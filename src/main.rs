@@ -2318,6 +2318,8 @@ fn bird_from_name(dir: &Path) -> Option<BirdKind> {
         ("pitta", BirdKind::Pitta),
         ("澤鵟", BirdKind::Harrier),
         ("harrier", BirdKind::Harrier),
+        ("秋沙", BirdKind::Merganser),
+        ("merganser", BirdKind::Merganser),
     ];
     dir.ancestors().find_map(|d| {
         let name = d.file_name()?.to_string_lossy().to_lowercase();
@@ -4514,8 +4516,131 @@ fn run_auto_boxes(
         let last = sent.lock().unwrap().clone();
         refine_by_whole(&photos, manual, &last, &eyes, crop, send);
     }
+    if bird == BirdKind::Merganser {
+        let last = sent.lock().unwrap().clone();
+        refine_by_merganser(&photos, manual, &last, crop, send);
+    }
     send(TrackMsg::Done(found + keep.iter().filter(|k| **k).count(), n));
 }
+
+/// 川秋沙：回原圖找「墨綠色的頭＋紅嘴＋白脖子」（見 [`track::merganser_heads`]），找到就把
+/// 十字搬到眼睛上。這種鳥身體長、白色多，動態偵測的框常落在背或尾巴，離頭三、四個頭寬
+/// （連拍_a12 實測），所以找的範圍大。頭多大照整批框寬的中位數換算。手動框不動
+fn refine_by_merganser(
+    photos: &Arc<Vec<PathBuf>>,
+    manual: &[Option<[f32; 4]>],
+    latest: &[Option<Subject>],
+    crop: Crop,
+    send: &dyn Fn(TrackMsg),
+) {
+    let todo: Vec<(usize, Subject)> = latest
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.filter(|s| s.src != BoxSrc::Manual && manual.get(i).is_none_or(|m| m.is_none())).map(|s| (i, s)))
+        .collect();
+    if todo.is_empty() {
+        return;
+    }
+    send(TrackMsg::Phase(format!("找川秋沙的頭（{} 張）…", todo.len())));
+    // 手動框過的就照手動框的大小（使用者框的就是頭）；沒有就照自動框的中位數換算
+    let mut widths: Vec<f32> = manual.iter().flatten().map(|r| r[2] - r[0]).collect();
+    let from_manual = !widths.is_empty();
+    if !from_manual {
+        widths = latest.iter().flatten().map(|s| s.rect[2] - s.rect[0]).collect();
+    }
+    widths.sort_by(f32::total_cmp);
+    let head_w = widths[widths.len() / 2] * if from_manual { 1.0 } else { MG_HEAD_OF_BOX };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let found: Vec<(usize, Subject, Option<(f32, f32, f32)>, f32)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = todo
+            .chunks(todo.len().div_ceil(threads))
+            .map(|part| {
+                sc.spawn(move || {
+                    part.iter()
+                        .filter_map(|&(i, s)| {
+                            let img = decode_full_for_track(&photos[i], crop)?;
+                            let (w, h) = (img.width() as f32, img.height() as f32);
+                            let r = s.rect;
+                            let bw = head_w * w;
+                            let (cx, cy) = ((r[0] + r[2]) / 2.0 * w, (r[1] + r[3]) / 2.0 * h);
+                            // 先在框四周找；沒有就整張找——框過幾張時，前面幾趟照手動框的樣子比對，
+                            // 有時把框帶到十幾個頭寬外（連拍_a12 每 10 張框 1 張實測）。綠頭、紅嘴、
+                            // 白脖子三樣湊在一起，整張也很少有第二處
+                            let near_box = |x0: u32, y0: u32, x1: u32, y1: u32| {
+                                let sub = image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image();
+                                // 分數最高的；差不多高的挑離框近的
+                                track::merganser_heads(&sub, bw)
+                                    .into_iter()
+                                    .map(|(x, y, sc)| (x0 as f32 + x, y0 as f32 + y, sc))
+                                    .max_by(|a, b| {
+                                        let near = |c: &(f32, f32, f32)| c.2 - 0.02 * (c.0 - cx).hypot(c.1 - cy) / bw;
+                                        near(a).total_cmp(&near(b))
+                                    })
+                            };
+                            let half = bw * MG_REACH;
+                            let (x0, y0) = ((cx - half).max(0.0) as u32, (cy - half).max(0.0) as u32);
+                            let (x1, y1) = (((cx + half) as u32).min(img.width()), ((cy + half) as u32).min(img.height()));
+                            let head = (x1 > x0 + 8 && y1 > y0 + 8)
+                                .then(|| near_box(x0, y0, x1, y1))
+                                .flatten()
+                                .or_else(|| near_box(0, 0, img.width(), img.height()))
+                                .map(|(hx, hy, sc)| (hx / w, hy / h, sc));
+                            Some((i, s, head, h / w))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    // 前後張驗證：連拍裡頭不會突然跳很遠。前後兩張內有一張的頭（或手動框）在 MG_JUMP 個
+    // 頭寬內才算——蘆葦、樹叢裡偶爾湊得出「暗綠＋紅褐＋淺色」，但前後張接不上
+    //（連拍_a12 鳥還沒進畫面、飛出畫面時，十字落在蘆葦上還自認有把握）
+    let mut heads: HashMap<usize, (f32, f32)> = found.iter().filter_map(|(i, _, hd, _)| hd.map(|(x, y, _)| (*i, (x, y)))).collect();
+    for (i, m) in manual.iter().enumerate() {
+        if let Some(r) = m {
+            heads.insert(i, ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0));
+        }
+    }
+    let moved: Vec<(usize, Option<Subject>)> = found
+        .into_iter()
+        .filter_map(|(i, s, head, aspect)| {
+            let joined = |x: f32, y: f32| {
+                (i.saturating_sub(MG_NEIGHBOURS)..=i + MG_NEIGHBOURS)
+                    .filter(|&j| j != i)
+                    .filter_map(|j| heads.get(&j))
+                    .any(|&(jx, jy)| (jx - x).hypot((jy - y) * aspect) <= MG_JUMP * head_w)
+            };
+            match head.filter(|&(x, y, _)| joined(x, y)) {
+                Some((hx, hy, sc)) => {
+                    let r = s.rect;
+                    let (dx, dy) = (hx - (r[0] + r[2]) / 2.0, hy - (r[1] + r[3]) / 2.0);
+                    let score = if sc >= MG_SURE { s.score.max(TRACK_SURE) } else { s.score.min(0.4) };
+                    Some((i, Some(Subject { rect: clamp_rect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]), score, ..s })))
+                }
+                // 找不到頭（或找到的接不上前後）：前面動態偵測的「有把握」只證明那一團在動，
+                // 川秋沙身體白、腳紅，框常落在肚子、腳上還自認有把握（連拍_a12 起飛那段），
+                // 一律請使用者過目
+                None => s.sure().then(|| (i, Some(Subject { score: s.score.min(0.4), ..s }))),
+            }
+        })
+        .collect();
+    if !moved.is_empty() {
+        send(TrackMsg::Boxes(moved));
+    }
+}
+
+/// 沒有手動框時，頭寬是動態偵測框寬的幾倍：連拍_a12 自動框中位數約 530 像素，使用者框的頭約 300
+const MG_HEAD_OF_BOX: f32 = 0.55;
+/// 往框中心四周找幾個頭寬（實測頭在框外 1.3～4.3 個頭寬）
+const MG_REACH: f32 = 5.0;
+/// 前後幾張內要有頭接得上
+const MG_NEIGHBOURS: usize = 2;
+/// 接得上＝離前後張的頭幾個頭寬內（低飛時一張移動不到一個頭寬，起飛濺水時兩、三個）
+const MG_JUMP: f32 = 4.0;
+/// 找到的頭分數到這裡就改成有把握（三樣都齊：綠頭、紅嘴、白脖子）。起飛時頭迎光、嘴淡，
+/// 真的頭也常只有 0.04～0.3（連拍_a12 實測）
+const MG_SURE: f32 = 0.12;
 
 /// 回原圖找眼睛（魚鷹，見 [`track::eye_candidates`]），找到就把框搬過去、讓十字落在
 /// 眼睛上。眼睛在原圖上只有二、三十個像素，工作圖上看不出來，所以每張再解一次
@@ -6833,16 +6958,18 @@ enum BirdKind {
     Pitta,
     Osprey,
     Harrier,
+    Merganser,
     Other,
 }
 
 impl BirdKind {
-    const ALL: [BirdKind; 6] = [
+    const ALL: [BirdKind; 7] = [
         BirdKind::Barbet,
         BirdKind::Kingfisher,
         BirdKind::Pitta,
         BirdKind::Osprey,
         BirdKind::Harrier,
+        BirdKind::Merganser,
         BirdKind::Other,
     ];
 
@@ -6853,6 +6980,7 @@ impl BirdKind {
             BirdKind::Pitta => "八色鳥",
             BirdKind::Osprey => "魚鷹",
             BirdKind::Harrier => "灰澤鵟",
+            BirdKind::Merganser => "川秋沙",
             BirdKind::Other => "其它",
         }
     }
@@ -6865,6 +6993,7 @@ impl BirdKind {
             BirdKind::Pitta => "pitta",
             BirdKind::Osprey => "osprey",
             BirdKind::Harrier => "harrier",
+            BirdKind::Merganser => "merganser",
             BirdKind::Other => "other",
         }
     }
@@ -38733,6 +38862,7 @@ mod tests {
         assert_eq!(bird_from_name(&p(r"D:\Birds\Osprey 2026")), Some(BirdKind::Osprey));
         // 最裡面那層先算：翠鳥圖庫底下放的魚鷹照片
         assert_eq!(bird_from_name(&p(r"F:\翠鳥圖庫\魚鷹")), Some(BirdKind::Osprey));
+        assert_eq!(bird_from_name(&p(r"F:\photo2video_圖庫\2026川秋沙\連拍_a12")), Some(BirdKind::Merganser));
         assert_eq!(bird_from_name(&p(r"F:\連拍1")), None);
         assert_eq!(bird_from_name(&p(r"F:\photo2video_圖庫\202505斗六赤翡翠_連拍")), None);
     }

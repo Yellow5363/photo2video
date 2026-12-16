@@ -1279,6 +1279,144 @@ pub struct WholeBird {
 /// 量「十字在不在鳥身上」的範圍（半徑，框寬的幾倍）
 const WHOLE_ON_R: f32 = 0.25;
 
+/// 川秋沙：在原圖的一塊裡找頭（使用者提供的特徵：整個頭墨綠色、嘴是紅的、前端有倒鉤）。
+/// 頭＝一塊**暗、偏綠**的顏色（實測 RGB 約 12,31,25～43,59,48，綠比紅多 15～30；
+/// 水面約 93,103,104，比較亮），一頭接著**紅嘴**（約 96,53,44、38,17,16，紅是綠的
+/// 1.6 倍以上），另一頭接著**白色的脖子**。三樣都要有才算。
+///
+/// `bw` 是頭大約多寬（像素，`img` 上）。回傳每個候選的十字位置（眼睛：頭往嘴那一端、
+/// 嘴基後面一點，使用者框的中心就在那裡）與分數（0～1），`img` 的像素座標
+pub fn merganser_heads(img: &RgbImage, bw: f32) -> Vec<(f32, f32, f32)> {
+    if bw < 6.0 || img.width() < 8 || img.height() < 8 {
+        return Vec::new();
+    }
+    let k = (MG_HEAD_PX / bw).min(1.0);
+    let (w, h) = (((img.width() as f32 * k).round() as usize).max(4), ((img.height() as f32 * k).round() as usize).max(4));
+    let small = image::imageops::resize(img, w as u32, h as u32, image::imageops::FilterType::Triangle);
+    let bwk = bw * k;
+    let mut green = vec![false; w * h];
+    let mut red = vec![false; w * h];
+    let mut white = vec![false; w * h];
+    for (i, p) in small.pixels().enumerate() {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // 頭：暗、不偏褐（褐色的尾巴紅比綠多）。墨綠色最典型，但起飛時頭迎著光拍成灰黑色
+        //（連拍_a12 第 40 張實測 20,20,20～73,75,72），也要算
+        green[i] = lum < MG_DARK && g >= r + MG_GREEN && g + 12.0 >= b;
+        // 嘴：偏紅的暖色。飛行時是深紅（96,53,44），迎光時淡成粉褐色（135,107,93）；
+        // 腳是很鮮的橘紅、幾乎沒有藍（224,64,2），不算
+        red[i] = r >= g * MG_RED && r >= b * 1.05 && r - g >= 12.0 && b >= g * MG_BILL_BLUE && lum > 20.0 && lum < 190.0;
+        white[i] = lum > MG_WHITE && r.max(g).max(b) - r.min(g).min(b) < 60.0;
+    }
+    // 綠的連成一塊一塊（四鄰）
+    let mut label = vec![u32::MAX; w * h];
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let (amin, amax) = (MG_AREA_MIN * bwk * bwk, MG_AREA_MAX * bwk * bwk);
+    for start in 0..w * h {
+        if !green[start] || label[start] != u32::MAX {
+            continue;
+        }
+        let id = start as u32;
+        label[start] = id;
+        stack.push(start);
+        let (mut area, mut sx, mut sy) = (0usize, 0f32, 0f32);
+        let mut bb = [usize::MAX, usize::MAX, 0, 0];
+        while let Some(p) = stack.pop() {
+            let (x, y) = (p % w, p / w);
+            area += 1;
+            sx += x as f32;
+            sy += y as f32;
+            bb = [bb[0].min(x), bb[1].min(y), bb[2].max(x), bb[3].max(y)];
+            for q in [(x > 0).then(|| p - 1), (x + 1 < w).then(|| p + 1), (y > 0).then(|| p - w), (y + 1 < h).then(|| p + w)].into_iter().flatten() {
+                if green[q] && label[q] == u32::MAX {
+                    label[q] = id;
+                    stack.push(q);
+                }
+            }
+        }
+        let a = area as f32;
+        if a < amin || a > amax {
+            continue;
+        }
+        let (gx, gy) = (sx / a, sy / a);
+        // 頭旁邊一圈：紅嘴、白脖子各有多少
+        let m = (MG_NEAR * bwk).ceil() as usize;
+        let (x0, y0, x1, y1) = (bb[0].saturating_sub(m), bb[1].saturating_sub(m), (bb[2] + m).min(w - 1), (bb[3] + m).min(h - 1));
+        let (mut rn, mut rx, mut ry, mut wn) = (0f32, 0f32, 0f32, 0f32);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let i = y * w + x;
+                if label[i] == id {
+                    continue;
+                }
+                if red[i] {
+                    rn += 1.0;
+                    rx += x as f32;
+                    ry += y as f32;
+                }
+                if white[i] {
+                    wn += 1.0;
+                }
+            }
+        }
+        let unit = bwk * bwk;
+        if rn < MG_RED_MIN * unit || wn < MG_WHITE_MIN * unit {
+            continue;
+        }
+        let (rx, ry) = (rx / rn, ry / rn);
+        // 嘴和脖子要在頭的兩邊：腳、翅膀旁邊也湊得出「暗＋紅＋白」，但不會一前一後
+        let (mut wx, mut wy) = (0f32, 0f32);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if white[y * w + x] && label[y * w + x] != id {
+                    wx += x as f32;
+                    wy += y as f32;
+                }
+            }
+        }
+        let (wx, wy) = (wx / wn, wy / wn);
+        let (ux, uy, vx, vy) = (rx - gx, ry - gy, wx - gx, wy - gy);
+        if (ux * vx + uy * vy) / (ux.hypot(uy) * vx.hypot(vy)).max(1e-3) > MG_OPPOSITE {
+            continue;
+        }
+        let score = (rn / (MG_RED_FULL * unit)).min(1.0) * (wn / (MG_WHITE_FULL * unit)).min(1.0) * (a / (MG_AREA_FULL * unit)).min(1.0);
+        // 十字：從頭的重心往嘴那邊走 MG_AIM
+        let (ax, ay) = (gx + (rx - gx) * MG_AIM, gy + (ry - gy) * MG_AIM);
+        out.push(((ax + 0.5) / k, (ay + 0.5) / k, score));
+    }
+    out
+}
+
+/// 縮到頭寬這麼多像素再找
+const MG_HEAD_PX: f32 = 40.0;
+/// 頭的「暗」：亮度上限（水面約 100）
+const MG_DARK: f32 = 80.0;
+/// 頭的「綠」：綠至少比紅多多少。頭上迎光的那半邊只多 2～8（連拍_a12 第 73 張），縮小平均後
+/// 門檻 8 就把整個頭丟掉；黑色翅膀紅綠差不多、水面靠亮度排除
+const MG_GREEN: f32 = 3.0;
+/// 嘴的「紅」：紅至少是綠的幾倍（迎光的粉褐色嘴約 1.26）
+const MG_RED: f32 = 1.35;
+/// 嘴的藍至少是綠的幾成：嘴 0.83～0.87，鮮橘紅的腳 0.03
+const MG_BILL_BLUE: f32 = 0.35;
+/// 從頭看，嘴和脖子的方向夾角的 cos 最多多少（要大致相反）
+const MG_OPPOSITE: f32 = -0.2;
+/// 脖子的「白」：亮度下限
+const MG_WHITE: f32 = 175.0;
+/// 頭（綠的那塊）面積，頭寬平方的幾倍：太小是陰影雜點、太大是整片暗水
+const MG_AREA_MIN: f32 = 0.03;
+const MG_AREA_MAX: f32 = 2.0;
+const MG_AREA_FULL: f32 = 0.2;
+/// 頭的外框往外幾個頭寬找嘴和脖子
+const MG_NEAR: f32 = 0.35;
+/// 紅嘴、白脖子至少多少（頭寬平方的幾倍），到多少給滿分
+const MG_RED_MIN: f32 = 0.005;
+const MG_RED_FULL: f32 = 0.04;
+const MG_WHITE_MIN: f32 = 0.02;
+const MG_WHITE_FULL: f32 = 0.08;
+/// 十字從頭的重心往紅嘴的重心走幾成（眼睛在頭靠嘴那一端）
+const MG_AIM: f32 = 0.45;
+
 /// 找整隻鳥的範圍：框寬的幾倍見方（魚鷹張開翅膀約三、四個框寬）
 const WHOLE_WIN: f32 = 6.0;
 /// 縮到這麼寬再找（像素）：細節夠分出鳥和背景，又算得快
