@@ -1308,6 +1308,37 @@ pub fn merganser_heads(img: &RgbImage, bw: f32) -> Vec<(f32, f32, f32)> {
         red[i] = r >= g * MG_RED && r >= b * 1.05 && r - g >= 12.0 && b >= g * MG_BILL_BLUE && lum > 20.0 && lum < 190.0;
         white[i] = lum > MG_WHITE && r.max(g).max(b) - r.min(g).min(b) < 60.0;
     }
+    // 白脖子要是一大片連在一起的白：蘆葦、草叢的淺色葉尖零零星星，湊起來數量也不少
+    //（連拍_a93 蘆葦裡的假頭就是這樣過關的）
+    {
+        let min = (MG_WHITE_BLOB * bwk * bwk) as usize;
+        let mut seen = vec![false; w * h];
+        let mut stack = Vec::new();
+        let mut blob = Vec::new();
+        for start in 0..w * h {
+            if !white[start] || seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            stack.push(start);
+            blob.clear();
+            while let Some(p) = stack.pop() {
+                blob.push(p);
+                let (x, y) = (p % w, p / w);
+                for q in [(x > 0).then(|| p - 1), (x + 1 < w).then(|| p + 1), (y > 0).then(|| p - w), (y + 1 < h).then(|| p + w)].into_iter().flatten() {
+                    if white[q] && !seen[q] {
+                        seen[q] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+            if blob.len() < min {
+                for &p in &blob {
+                    white[p] = false;
+                }
+            }
+        }
+    }
     // 綠的連成一塊一塊（四鄰）
     let mut label = vec![u32::MAX; w * h];
     let mut out = Vec::new();
@@ -1380,7 +1411,8 @@ pub fn merganser_heads(img: &RgbImage, bw: f32) -> Vec<(f32, f32, f32)> {
         if (ux * vx + uy * vy) / (ux.hypot(uy) * vx.hypot(vy)).max(1e-3) > MG_OPPOSITE {
             continue;
         }
-        let score = (rn / (MG_RED_FULL * unit)).min(1.0) * (wn / (MG_WHITE_FULL * unit)).min(1.0) * (a / (MG_AREA_FULL * unit)).min(1.0);
+        // 頭的面積只當門檻、不算分：迎光時墨綠只剩背光那半邊，面積常只有一半（連拍_a93）
+        let score = (rn / (MG_RED_FULL * unit)).min(1.0) * (wn / (MG_WHITE_FULL * unit)).min(1.0);
         // 十字：從頭的重心往嘴那邊走 MG_AIM
         let (ax, ay) = (gx + (rx - gx) * MG_AIM, gy + (ry - gy) * MG_AIM);
         out.push(((ax + 0.5) / k, (ay + 0.5) / k, score));
@@ -1388,15 +1420,20 @@ pub fn merganser_heads(img: &RgbImage, bw: f32) -> Vec<(f32, f32, f32)> {
     out
 }
 
-/// 縮到頭寬這麼多像素再找
-const MG_HEAD_PX: f32 = 40.0;
+/// 縮到頭寬這麼多像素再找。嘴很細（約頭長的 6%），縮到 40 像素時只剩兩個像素高、
+/// 跟旁邊的水混在一起就不紅了（連拍_a93）
+const MG_HEAD_PX: f32 = 64.0;
 /// 頭的「暗」：亮度上限（水面約 100）
 const MG_DARK: f32 = 80.0;
 /// 頭的「綠」：綠至少比紅多多少。頭上迎光的那半邊只多 2～8（連拍_a12 第 73 張），縮小平均後
-/// 門檻 8 就把整個頭丟掉；黑色翅膀紅綠差不多、水面靠亮度排除
+/// 門檻 8 就把整個頭丟掉。試過收黑色的頭（只要「暗、不偏褐」）：連拍_a12 翅膀上的黑斑被當成頭；
+/// 再加「頭要圓、嘴要伸出去」的形狀條件，真的頭也一起被擋掉（連拍_a12 14→7 張），都收回。
+/// 逆光拍成黑色的頭（連拍_a93 起飛那段）目前找不到，留給使用者
 const MG_GREEN: f32 = 3.0;
-/// 嘴的「紅」：紅至少是綠的幾倍（迎光的粉褐色嘴約 1.26）
-const MG_RED: f32 = 1.35;
+/// 嘴的「紅」：紅至少是綠的幾倍（連拍_a93 淡鮭魚色的嘴 1.28～1.55）
+const MG_RED: f32 = 1.25;
+/// 白脖子那一片至少多大（頭寬平方的幾倍）
+const MG_WHITE_BLOB: f32 = 0.15;
 /// 嘴的藍至少是綠的幾成：嘴 0.83～0.87，鮮橘紅的腳 0.03
 const MG_BILL_BLUE: f32 = 0.35;
 /// 從頭看，嘴和脖子的方向夾角的 cos 最多多少（要大致相反）
@@ -1406,12 +1443,11 @@ const MG_WHITE: f32 = 175.0;
 /// 頭（綠的那塊）面積，頭寬平方的幾倍：太小是陰影雜點、太大是整片暗水
 const MG_AREA_MIN: f32 = 0.03;
 const MG_AREA_MAX: f32 = 2.0;
-const MG_AREA_FULL: f32 = 0.2;
 /// 頭的外框往外幾個頭寬找嘴和脖子
 const MG_NEAR: f32 = 0.35;
 /// 紅嘴、白脖子至少多少（頭寬平方的幾倍），到多少給滿分
 const MG_RED_MIN: f32 = 0.005;
-const MG_RED_FULL: f32 = 0.04;
+const MG_RED_FULL: f32 = 0.02;
 const MG_WHITE_MIN: f32 = 0.02;
 const MG_WHITE_FULL: f32 = 0.08;
 /// 十字從頭的重心往紅嘴的重心走幾成（眼睛在頭靠嘴那一端）

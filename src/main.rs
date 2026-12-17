@@ -4518,18 +4518,22 @@ fn run_auto_boxes(
     }
     if bird == BirdKind::Merganser {
         let last = sent.lock().unwrap().clone();
-        refine_by_merganser(&photos, manual, &last, crop, send);
+        // 會動的那幾團（動態偵測的候選）：頭只在鳥身上找
+        let motion: Vec<Vec<[f32; 4]>> = cands.iter().map(|c| c.iter().map(|f| f.rect).collect()).collect();
+        refine_by_merganser(&photos, manual, &last, &motion, crop, send);
     }
     send(TrackMsg::Done(found + keep.iter().filter(|k| **k).count(), n));
 }
 
 /// 川秋沙：回原圖找「墨綠色的頭＋紅嘴＋白脖子」（見 [`track::merganser_heads`]），找到就把
 /// 十字搬到眼睛上。這種鳥身體長、白色多，動態偵測的框常落在背或尾巴，離頭三、四個頭寬
-/// （連拍_a12 實測），所以找的範圍大。頭多大照整批框寬的中位數換算。手動框不動
+/// （連拍_a12 實測），所以在每一團「會動的」（`motion`，動態偵測的候選）外面多留兩個頭寬找，
+/// 會動的地方以外不找——墨綠色的樹葉才不會被當成頭（使用者提示）。手動框不動
 fn refine_by_merganser(
     photos: &Arc<Vec<PathBuf>>,
     manual: &[Option<[f32; 4]>],
     latest: &[Option<Subject>],
+    motion: &[Vec<[f32; 4]>],
     crop: Crop,
     send: &dyn Fn(TrackMsg),
 ) {
@@ -4542,14 +4546,15 @@ fn refine_by_merganser(
         return;
     }
     send(TrackMsg::Phase(format!("找川秋沙的頭（{} 張）…", todo.len())));
-    // 手動框過的就照手動框的大小（使用者框的就是頭）；沒有就照自動框的中位數換算
-    let mut widths: Vec<f32> = manual.iter().flatten().map(|r| r[2] - r[0]).collect();
-    let from_manual = !widths.is_empty();
-    if !from_manual {
-        widths = latest.iter().flatten().map(|s| s.rect[2] - s.rect[0]).collect();
-    }
-    widths.sort_by(f32::total_cmp);
-    let head_w = widths[widths.len() / 2] * if from_manual { 1.0 } else { MG_HEAD_OF_BOX };
+    // 頭多大：自動框中位數換算；手動框過的取兩者小的那個——使用者常留預設大小的框，
+    // 不一定框緊頭（連拍_a93 有一半是 414 像素，頭其實約 150）
+    let median = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied()
+    };
+    let from_auto = median(latest.iter().flatten().filter(|s| s.src != BoxSrc::Manual).map(|s| s.rect[2] - s.rect[0]).collect()).map(|w| w * MG_HEAD_OF_BOX);
+    let from_manual = median(manual.iter().flatten().map(|r| r[2] - r[0]).collect());
+    let Some(head_w) = from_auto.into_iter().chain(from_manual).reduce(f32::min) else { return };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     let found: Vec<(usize, Subject, Option<(f32, f32, f32)>, f32)> = std::thread::scope(|sc| {
         let hs: Vec<_> = todo
@@ -4563,9 +4568,9 @@ fn refine_by_merganser(
                             let r = s.rect;
                             let bw = head_w * w;
                             let (cx, cy) = ((r[0] + r[2]) / 2.0 * w, (r[1] + r[3]) / 2.0 * h);
-                            // 先在框四周找；沒有就整張找——框過幾張時，前面幾趟照手動框的樣子比對，
-                            // 有時把框帶到十幾個頭寬外（連拍_a12 每 10 張框 1 張實測）。綠頭、紅嘴、
-                            // 白脖子三樣湊在一起，整張也很少有第二處
+                            // 只在**會動的那幾團**裡找（使用者提示：先找到在動的鳥，再在裡面找墨綠色的
+                            // 頭，才不會找到墨綠色的樹葉）。之前在框四周、找不到再整張找，蘆葉裡的
+                            // 暗綠葉、紅褐莖、淺色葉尖湊成「頭」，而且前後張都在同一處（連拍_a93）
                             let near_box = |x0: u32, y0: u32, x1: u32, y1: u32| {
                                 let sub = image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image();
                                 // 分數最高的；差不多高的挑離框近的
@@ -4577,13 +4582,26 @@ fn refine_by_merganser(
                                         near(a).total_cmp(&near(b))
                                     })
                             };
-                            let half = bw * MG_REACH;
-                            let (x0, y0) = ((cx - half).max(0.0) as u32, (cy - half).max(0.0) as u32);
-                            let (x1, y1) = (((cx + half) as u32).min(img.width()), ((cy + half) as u32).min(img.height()));
-                            let head = (x1 > x0 + 8 && y1 > y0 + 8)
-                                .then(|| near_box(x0, y0, x1, y1))
-                                .flatten()
-                                .or_else(|| near_box(0, 0, img.width(), img.height()))
+                            // 每一團往外多留 MG_MOTION_PAD 個頭寬：動的常是翅膀、身體，頭在邊上。
+                            // 沒有動態偵測結果的那張（第一張讀不到之類）才退回框的四周
+                            let regions: Vec<[f32; 4]> = match motion.get(i).filter(|m| !m.is_empty()) {
+                                Some(m) => m.clone(),
+                                None => vec![[r[0], r[1], r[2], r[3]]],
+                            };
+                            let pad = bw * MG_MOTION_PAD;
+                            let head = regions
+                                .iter()
+                                .filter_map(|m| {
+                                    let x0 = (m[0] * w - pad).max(0.0) as u32;
+                                    let y0 = (m[1] * h - pad).max(0.0) as u32;
+                                    let x1 = ((m[2] * w + pad) as u32).min(img.width());
+                                    let y1 = ((m[3] * h + pad) as u32).min(img.height());
+                                    (x1 > x0 + 8 && y1 > y0 + 8).then(|| near_box(x0, y0, x1, y1)).flatten()
+                                })
+                                .max_by(|a, b| {
+                                    let near = |c: &(f32, f32, f32)| c.2 - 0.02 * (c.0 - cx).hypot(c.1 - cy) / bw;
+                                    near(a).total_cmp(&near(b))
+                                })
                                 .map(|(hx, hy, sc)| (hx / w, hy / h, sc));
                             Some((i, s, head, h / w))
                         })
@@ -4632,8 +4650,8 @@ fn refine_by_merganser(
 
 /// 沒有手動框時，頭寬是動態偵測框寬的幾倍：連拍_a12 自動框中位數約 530 像素，使用者框的頭約 300
 const MG_HEAD_OF_BOX: f32 = 0.55;
-/// 往框中心四周找幾個頭寬（實測頭在框外 1.3～4.3 個頭寬）
-const MG_REACH: f32 = 5.0;
+/// 會動的那一團往外多找幾個頭寬（動態偵測常只框到翅膀、身體）
+const MG_MOTION_PAD: f32 = 2.0;
 /// 前後幾張內要有頭接得上
 const MG_NEIGHBOURS: usize = 2;
 /// 接得上＝離前後張的頭幾個頭寬內（低飛時一張移動不到一個頭寬，起飛濺水時兩、三個）
@@ -4887,6 +4905,30 @@ fn tune_on_manual(photos: &[PathBuf], manual: &[Option<[f32; 4]>], base: &[f32],
         .filter_map(|(i, r)| Some((decode_for_track(&photos[i], crop)?.rgb()?, (*r)?)))
         .collect();
     (!marked.is_empty()).then(|| headnet::fine_tune(base, &marked))
+}
+
+/// 這一批裡尺寸跟大多數不一樣的那幾張（多半是在別的軟體裁過再存的）：
+/// 回傳它們的位置與大多數那個尺寸。
+///
+/// 主體框是照「照片寬度的比例」記的，裁過的那張同樣比例框到的範圍小一圈，
+/// 輸出時那一格的鳥就忽然變大（使用者回報連拍_a93 的 A9303459）。
+/// 直拍、橫拍當成同一種（長邊×短邊比）；讀不到尺寸的不算。
+/// 八成以上是同一個尺寸才算「一批」，各種尺寸混著的（手機加相機）就不提醒
+fn odd_sizes(sizes: &[Option<(u32, u32)>]) -> Option<(Vec<usize>, (u32, u32))> {
+    let norm = |(w, h): (u32, u32)| (w.max(h), w.min(h));
+    let mut count: HashMap<(u32, u32), usize> = HashMap::new();
+    for d in sizes.iter().flatten() {
+        *count.entry(norm(*d)).or_default() += 1;
+    }
+    let known: usize = count.values().sum();
+    let (&main, &c) = count.iter().max_by_key(|(_, c)| **c)?;
+    if c == known || known < 5 || c * 10 < known * 8 {
+        return None;
+    }
+    let odd = (0..sizes.len())
+        .filter(|&i| sizes[i].is_some_and(|d| norm(d) != main))
+        .collect();
+    Some((odd, main))
 }
 
 /// 這一批照片的原始尺寸是不是不只一種（各自裁過）。讀不到尺寸的不算
@@ -7281,6 +7323,9 @@ struct TrackTool {
     /// 縮圖列只顯示程式框好了的那幾張（自動框選與追蹤補上、沒標要檢查的，不含手動框）。
     /// 與上面兩個互斥
     only_auto: bool,
+    /// 縮圖列只顯示一個框都沒有的那幾張（使用者要求：「沒框到」跟「框了但沒把握」
+    /// 分開看）。與上面三個互斥
+    only_missing: bool,
     /// 每張照片的主體框。三種來源共用這一份（見 [`BoxSrc`]）：
     /// 自動框選填滿它，使用者拖曳覆蓋其中幾張，追蹤則把手動框之間補起來
     boxes: HashMap<PathBuf, Subject>,
@@ -10007,6 +10052,15 @@ struct App {
     /// 每張照片的尺寸快取（已套用 EXIF 方向；None＝讀取失敗不重試），
     /// 讓 native 解析度重算只讀「新照片」的檔頭
     dims_cache: HashMap<PathBuf, Option<(u32, u32)>>,
+    /// 背景補讀 `dims_cache` 還沒有的照片尺寸（給「尺寸不一樣」提醒用，
+    /// 上千張讀檔頭不能卡在畫面執行緒）
+    dims_scan: Option<Receiver<Vec<(PathBuf, Option<(u32, u32)>)>>>,
+    /// 使用者按掉「尺寸不一樣」提醒時的那幾張；清單變了（換回原檔、又多一張）才再出來
+    size_warn_hidden: Vec<PathBuf>,
+    /// 「看下一張」輪到第幾張尺寸不一樣的
+    size_warn_next: usize,
+    /// 上次重讀「尺寸不一樣」那幾張的時間：使用者換回原檔時檔名不變，快取裡還是舊尺寸
+    size_warn_recheck: f64,
     sub_entries: Vec<SubtitleEntry>,
     sub_style: SubtitleStyle,
     /// 預覽區目前選取的文字（sub_entries 索引），用於顯示縮放/旋轉控制框
@@ -10164,6 +10218,10 @@ impl App {
             crop_aspect: CropAspect::Free,
             native_res_cache: None,
             dims_cache: HashMap::new(),
+            dims_scan: None,
+            size_warn_hidden: Vec::new(),
+            size_warn_next: 0,
+            size_warn_recheck: 0.0,
             sub_entries: Vec::new(),
             sub_style: SubtitleStyle::default(),
             sel_text: None,
@@ -10301,6 +10359,131 @@ impl App {
         d
     }
 
+    /// 收背景讀好的尺寸；還有照片沒讀過、背景又閒著就再派一輪。
+    /// 照片增減、開專案都不用另外呼叫：每次畫工作區時看一下就好
+    fn poll_dims_scan(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.dims_scan {
+            match rx.try_recv() {
+                Ok(got) => {
+                    self.dims_cache.extend(got);
+                    self.dims_scan = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.dims_scan = None,
+            }
+        }
+        let missing: Vec<PathBuf> = self
+            .photos
+            .iter()
+            .filter(|p| !self.dims_cache.contains_key(*p))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let got = missing.into_iter().map(|p| {
+                let d = oriented_dimensions(&p);
+                (p, d)
+            });
+            let _ = tx.send(got.collect());
+            ctx.request_repaint();
+        });
+        self.dims_scan = Some(rx);
+    }
+
+    /// 照片轉影片工作區上方那條「有幾張尺寸跟其他張不一樣」的提醒（見 [`odd_sizes`]）
+    fn ui_size_warning(&mut self, ui: &mut egui::Ui) {
+        let sizes: Vec<Option<(u32, u32)>> = self
+            .photos
+            .iter()
+            .map(|p| self.dims_cache.get(p).copied().flatten())
+            .collect();
+        let Some((odd, (mw, mh))) = odd_sizes(&sizes) else { return };
+        // 換回原檔（同一個檔名）之後提醒要自己消失：每兩秒重讀這幾張的檔頭，張數少、只讀檔頭不貴
+        let now = ui.input(|i| i.time);
+        if now - self.size_warn_recheck > 2.0 {
+            self.size_warn_recheck = now;
+            let mut changed = false;
+            for &i in odd.iter().take(20) {
+                let p = self.photos[i].clone();
+                let d = oriented_dimensions(&p);
+                if d != sizes[i] {
+                    self.dims_cache.insert(p, d);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.native_res_cache = None;
+                return;
+            }
+        }
+        let odd_paths: Vec<PathBuf> = odd.iter().map(|&i| self.photos[i].clone()).collect();
+        if odd_paths == self.size_warn_hidden {
+            return;
+        }
+        let first = odd[0];
+        let name = |i: usize| {
+            self.photos[i]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let (fw, fh) = sizes[first].unwrap_or_default();
+        let what = if odd.len() == 1 {
+            format!("第 {} 張 {}（{fw}×{fh}）", first + 1, name(first))
+        } else {
+            format!("有 {} 張，例如第 {} 張 {}（{fw}×{fh}）", odd.len(), first + 1, name(first))
+        };
+        let tip = odd
+            .iter()
+            .take(30)
+            .map(|&i| {
+                let (w, h) = sizes[i].unwrap_or_default();
+                format!("第 {} 張 {}　{w}×{h}", i + 1, name(i))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut jump = None;
+        let mut hide = false;
+        egui::Frame::default()
+            .fill(theme::CARD)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("⚠ 照片尺寸不一樣").strong().color(theme::TRACK));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{what}跟其他張（{mw}×{mh}）不同，大概是裁過，輸出時鳥會忽然變大。\
+                             建議換回原檔再重框，或把它移除"
+                        ))
+                        .size(12.0)
+                        .color(theme::TEXT),
+                    )
+                    .on_hover_text(tip);
+                    let label = if odd.len() == 1 { "看這張" } else { "看下一張" };
+                    if ui.button(label).clicked() {
+                        jump = Some(odd[self.size_warn_next % odd.len()]);
+                        self.size_warn_next += 1;
+                    }
+                    if ui.button("知道了").on_hover_text("這幾張不再提醒").clicked() {
+                        hide = true;
+                    }
+                });
+            });
+        ui.add_space(8.0);
+        if let Some(i) = jump {
+            self.select_photo(Some(i));
+            self.scroll_to_selected = true;
+        }
+        if hide {
+            self.size_warn_hidden = odd_paths;
+        }
+    }
+
     /// 使用者自己框過的照片是清單裡的第幾張（照片順序，追蹤要照這個順序分段）
     fn track_manual_idx(&self) -> Vec<(usize, [f32; 4])> {
         let mut v: Vec<(usize, [f32; 4])> = self
@@ -10335,6 +10518,8 @@ impl App {
             Some(self.track_manual_idx().iter().map(|m| m.0).collect())
         } else if self.track.only_auto && track_on {
             Some(self.track_auto_idx())
+        } else if self.track.only_missing && track_on {
+            Some(self.track_missing_idx())
         } else {
             (self.track.only_unsure && track_on).then(|| self.track_unsure())
         }
@@ -10370,6 +10555,11 @@ impl App {
 
     /// 還沒框到、或框得沒把握的照片（照片順序）。逐一檢查與「整批移除」
     /// 都以這一份為準
+    /// 一個框都沒有的照片（照片順序）：自動框選、追蹤都沒找到，使用者也還沒框
+    fn track_missing_idx(&self) -> Vec<usize> {
+        (0..self.photos.len()).filter(|&i| self.track.box_of(&self.photos[i]).is_none()).collect()
+    }
+
     fn track_unsure(&self) -> Vec<usize> {
         (0..self.photos.len())
             .filter(|&i| !self.track.box_of(&self.photos[i]).is_some_and(|s| s.sure()))
@@ -14304,6 +14494,8 @@ impl App {
                         self.track_manual_idx().first().map_or(0, |m| m.0)
                     } else if self.track.only_auto {
                         self.track_auto_idx().first().copied().unwrap_or(0)
+                    } else if self.track.only_missing {
+                        self.track_missing_idx().first().copied().unwrap_or(0)
                     } else {
                         0
                     };
@@ -14341,6 +14533,7 @@ impl App {
                         if self.track.only_unsure {
                             self.track.only_manual = false;
                             self.track.only_auto = false;
+                            self.track.only_missing = false;
                             // 目前這張不在要檢查的名單裡就跳到第一張要檢查的：
                             // 縮圖列只排那幾張，預覽停在別張會對不上（使用者回報）
                             let left = self.track_unsure();
@@ -14374,6 +14567,7 @@ impl App {
                         if self.track.only_manual {
                             self.track.only_unsure = false;
                             self.track.only_auto = false;
+                            self.track.only_missing = false;
                             // 目前這張不是手動框的就跳到第一張手動框的
                             let manual: Vec<usize> = self.track_manual_idx().iter().map(|m| m.0).collect();
                             if !self.preview_selected.is_some_and(|i| manual.contains(&i)) {
@@ -14399,10 +14593,37 @@ impl App {
                         if self.track.only_auto {
                             self.track.only_unsure = false;
                             self.track.only_manual = false;
+                            self.track.only_missing = false;
                             // 目前這張不是程式框的就跳到第一張程式框的
                             let auto = self.track_auto_idx();
                             if !self.preview_selected.is_some_and(|i| auto.contains(&i)) {
                                 if let Some(&i) = auto.first() {
+                                    self.multi_sel.clear();
+                                    self.select_photo(Some(i));
+                                    self.mark_preview_dirty();
+                                }
+                            }
+                        }
+                        self.scroll_to_selected = true;
+                    }
+                }
+                // 只留一個框都沒有的那幾張（使用者要求）：「要檢查的」裡混著框了但沒把握的，
+                // 要先把完全沒框到的補框，在那一排裡找不到
+                let missing_n = self.track_missing_idx().len();
+                if missing_n > 0 || self.track.only_missing {
+                    let label = format!("⭕ 只顯示沒框到的（{missing_n}）");
+                    if check_label(ui, self.track.only_missing, label)
+                        .on_hover_text("下面的縮圖列只排一個框都沒有的照片（自動框選、追蹤都沒找到的）；\n框了但沒把握的不在這裡，看「只顯示要檢查的」")
+                        .clicked()
+                    {
+                        self.track.only_missing = !self.track.only_missing;
+                        if self.track.only_missing {
+                            self.track.only_unsure = false;
+                            self.track.only_manual = false;
+                            self.track.only_auto = false;
+                            let miss = self.track_missing_idx();
+                            if !self.preview_selected.is_some_and(|i| miss.contains(&i)) {
+                                if let Some(&i) = miss.first() {
                                     self.multi_sel.clear();
                                     self.select_photo(Some(i));
                                     self.mark_preview_dirty();
@@ -14425,6 +14646,10 @@ impl App {
                     let a = self.track_auto_idx();
                     let label = format!("⏭ 下一張自動框選的（{}）", a.len());
                     (a, label, "跳到下一張程式框的照片")
+                } else if self.track.only_missing {
+                    let m = self.track_missing_idx();
+                    let label = format!("⏭ 下一張沒框到的（{}）", m.len());
+                    (m, label, "跳到下一張一個框都沒有的照片")
                 } else {
                     let label = format!("⏭ 下一張要檢查的（{}）", unsure.len());
                     (unsure.clone(), label, "跳到下一張沒框到、或框得沒把握的照片")
@@ -15328,6 +15553,8 @@ impl App {
         if self.photos.is_empty() {
             return;
         }
+        self.poll_dims_scan(ctx);
+        self.ui_size_warning(ui);
 
         // 預覽卡片
         let film_h = 96.0;
@@ -15597,7 +15824,7 @@ impl App {
             _ => all,
         };
         let n = view.len();
-        if nothing_left && !self.track.only_manual && !self.track.only_auto && !self.photos.is_empty() {
+        if nothing_left && !self.track.only_manual && !self.track.only_auto && !self.track.only_missing && !self.photos.is_empty() {
             ui.label(
                 egui::RichText::new("✔ 每一張都框好了，沒有要檢查的——下面照原來的順序顯示全部照片")
                     .size(11.0)
@@ -38850,6 +39077,23 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_sizes_finds_cropped_photo() {
+        let full = Some((6000, 4000));
+        // 連拍_a93 的情形：一堆原尺寸夾一張裁過的
+        let mut v = vec![full; 9];
+        v.insert(4, Some((4458, 2972)));
+        assert_eq!(odd_sizes(&v), Some((vec![4], (6000, 4000))));
+        // 直拍不算不一樣；讀不到的不算
+        v[4] = Some((4000, 6000));
+        v.push(None);
+        assert_eq!(odd_sizes(&v), None);
+        // 張數太少、或各種尺寸混著（手機加相機）不提醒
+        assert_eq!(odd_sizes(&[full, full, Some((100, 80))]), None);
+        let mixed: Vec<_> = (0..10).map(|i| if i % 3 == 0 { Some((4032, 3024)) } else { full }).collect();
+        assert_eq!(odd_sizes(&mixed), None);
+    }
 
     #[test]
     fn bird_from_folder_name() {
