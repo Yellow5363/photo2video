@@ -1237,10 +1237,13 @@ fn draw_text(img: &mut RgbImage, item: &TextItem, style: &SubtitleStyle, font: &
     let center = [item.x * iw, item.y * ih];
     let angle = item.rot.to_radians();
     let (sin, cos) = angle.sin_cos();
-    // 版面座標（原點在文字區塊左上角）↔ 影像座標
+    // 版面座標（原點在文字區塊左上角）↔ 影像座標。斜體是先以區塊中心水平斜切
+    // 再旋轉，與預覽、影片輸出的斜法相同（見 [`crate::ITALIC_SHEAR`]）
     let block_c = [bw * 0.5, bh * 0.5];
+    let k = if style.italic { crate::ITALIC_SHEAR } else { 0.0 };
     let to_img = |p: [f32; 2]| {
         let (dx, dy) = (p[0] - block_c[0], p[1] - block_c[1]);
+        let dx = dx - k * dy;
         [
             center[0] + dx * cos - dy * sin,
             center[1] + dx * sin + dy * cos,
@@ -1248,10 +1251,8 @@ fn draw_text(img: &mut RgbImage, item: &TextItem, style: &SubtitleStyle, font: &
     };
     let to_block = |p: [f32; 2]| {
         let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
-        [
-            block_c[0] + dx * cos + dy * sin,
-            block_c[1] - dx * sin + dy * cos,
-        ]
+        let (ux, uy) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+        [block_c[0] + ux + k * uy, block_c[1] + uy]
     };
 
     // 要動到的影像範圍：文字區塊（含底框與外框）四個角轉到影像座標後的外接矩形。
@@ -1586,6 +1587,33 @@ mod tests {
         for (x, y) in [(2u32, 2u32), (397, 2), (2, 297), (397, 297)] {
             assert!(!bright(x, y), "四個角不該被畫到");
         }
+    }
+
+    #[test]
+    fn italic_text_leans_right_and_stays_centred() {
+        let Some(font) = any_font() else { return };
+        // 「I」那一豎每一列的亮點重心：斜體時上面比下面偏右、整塊仍在中心附近
+        let draw = |italic: bool| {
+            let mut img = solid(400, 300, [0, 0, 0]);
+            let style = SubtitleStyle { outline_w: 0, italic, ..SubtitleStyle::default() };
+            let t = TextItem { text: "I".into(), x: 0.5, y: 0.5, size: 600, ..TextItem::default() };
+            draw_texts(&mut img, std::slice::from_ref(&t), &style, &font);
+            let row = |y: u32| {
+                let xs: Vec<u32> = (0..400).filter(|&x| img.get_pixel(x, y).0[0] > 128).collect();
+                (!xs.is_empty()).then(|| xs.iter().sum::<u32>() as f32 / xs.len() as f32)
+            };
+            let rows: Vec<(u32, f32)> = (0..300).filter_map(|y| row(y).map(|c| (y, c))).collect();
+            assert!(rows.len() > 40, "字太小或沒畫出來");
+            let (top, bottom) = (rows[rows.len() / 5].1, rows[rows.len() * 4 / 5].1);
+            let mid = rows.iter().map(|r| r.1).sum::<f32>() / rows.len() as f32;
+            (top - bottom, mid)
+        };
+        let (lean, mid) = draw(false);
+        assert!(lean.abs() < 2.0, "正體不該斜：{lean}");
+        assert!((mid - 200.0).abs() < 15.0);
+        let (lean, mid) = draw(true);
+        assert!(lean > 10.0, "斜體上緣要往右：{lean}");
+        assert!((mid - 200.0).abs() < 15.0, "斜體後還是要在中心附近：{mid}");
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub struct DehazeProject {
     pub text_outline_w: i32,
     pub text_outline_color: [u8; 4],
     pub text_boxed: bool,
+    pub text_italic: bool,
     /// 遮色片工具的設定
     pub brush_size: i32,
     pub radial_invert: bool,
@@ -116,6 +117,7 @@ impl Default for DehazeProject {
             text_outline_w: 2,
             text_outline_color: [0, 0, 0, 255],
             text_boxed: false,
+            text_italic: false,
             brush_size: 10,
             radial_invert: false,
             object_feather: dehaze::OBJECT_FEATHER,
@@ -266,6 +268,7 @@ pub struct MovieProject {
     pub text_outline_w: i32,
     pub text_outline_color: [u8; 4],
     pub text_boxed: bool,
+    pub text_italic: bool,
     /// 背景音樂：檔案，以及音樂與影片原聲各自的音量（百分比）
     pub music_path: Option<PathBuf>,
     pub music_volume: i32,
@@ -308,6 +311,7 @@ impl Default for MovieProject {
             text_outline_w: 2,
             text_outline_color: [0, 0, 0, 255],
             text_boxed: false,
+            text_italic: false,
             music_path: None,
             music_volume: 100,
             src_volume: 100,

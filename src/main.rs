@@ -777,6 +777,9 @@ struct SubtitleStyle {
     outline_w: i32,
     outline_color: egui::Color32,
     boxed: bool,
+    /// 斜體：整塊文字以中心水平斜切（見 [`ITALIC_SHEAR`]）。字型檔多半沒有斜體版本，
+    /// 所以不是換字型，而是預覽、存檔、影片輸出三邊用同一個比例把字斜過去
+    italic: bool,
 }
 
 impl Default for SubtitleStyle {
@@ -787,6 +790,7 @@ impl Default for SubtitleStyle {
             outline_w: 2,
             outline_color: egui::Color32::BLACK,
             boxed: false,
+            italic: false,
         }
     }
 }
@@ -826,6 +830,71 @@ impl Default for SubtitleEntry {
     fn default() -> Self {
         Self::new(1, 1)
     }
+}
+
+/// 疊在影片上的一張圖片（標誌、貼圖、簽名…）：從第 start 張到第 end 張
+/// （1-based、含端點）顯示。位置是圖片中心在畫面上的比例（0~1），
+/// 大小是圖片寬度佔畫面寬的比例（高度照圖片本身的比例），旋轉單位為度（順時針），
+/// 不透明度 0~1。GIF 在影片裡會動
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ImageOverlay {
+    path: PathBuf,
+    start: usize,
+    end: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    rot: f32,
+    opacity: f32,
+}
+
+/// 疊圖大小（佔畫面寬的比例）的上下限
+const OVERLAY_W_MIN: f32 = 0.02;
+const OVERLAY_W_MAX: f32 = 1.5;
+
+/// 疊圖可以用的副檔名（GIF 會動，其餘是靜態圖）
+const OVERLAY_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+impl Default for ImageOverlay {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            start: 1,
+            end: 1,
+            // 預設放右上角、畫面寬的兩成：多半是放標誌，不擋到主體
+            x: 0.85,
+            y: 0.15,
+            w: 0.2,
+            rot: 0.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl ImageOverlay {
+    /// 數值夾回合理範圍（開舊檔或手改過的專案檔）
+    fn clamped(mut self) -> Self {
+        let fin = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.x = fin(self.x, 0.5).clamp(0.0, 1.0);
+        self.y = fin(self.y, 0.5).clamp(0.0, 1.0);
+        self.w = fin(self.w, 0.2).clamp(OVERLAY_W_MIN, OVERLAY_W_MAX);
+        self.rot = fin(self.rot, 0.0).clamp(-180.0, 180.0);
+        self.opacity = fin(self.opacity, 1.0).clamp(0.05, 1.0);
+        self
+    }
+}
+
+/// 一段以照片編號（1-based、含端點）綁定的範圍，在第 `rn` 張被移除後跟著前移。
+/// 回傳 false＝綁定的照片全被移除，這一段該刪掉
+fn shift_range_after_remove(start: &mut usize, end: &mut usize, rn: usize) -> bool {
+    if *start > rn {
+        *start -= 1;
+    }
+    if *end >= rn {
+        *end -= 1;
+    }
+    *end >= *start
 }
 
 /// 照片之間的轉場效果
@@ -931,6 +1000,9 @@ struct ProjectFile {
     sub_outline_w: i32,
     sub_outline_color: [u8; 4],
     sub_boxed: bool,
+    sub_italic: bool,
+    /// 疊在影片上的圖片（見 [`ImageOverlay`]）
+    img_overlays: Vec<ImageOverlay>,
     /// 每張照片的主體框：(照片, [x0, y0, x1, y1] 相對座標, 來源, 把握程度)。
     /// 來源 0＝手動、1＝自動框選、2＝追蹤（見 [`BoxSrc`]）。
     ///
@@ -977,6 +1049,8 @@ impl Default for ProjectFile {
             sub_outline_w: style.outline_w,
             sub_outline_color: style.outline_color.to_array(),
             sub_boxed: style.boxed,
+            sub_italic: style.italic,
+            img_overlays: Vec::new(),
             track_boxes: Vec::new(),
             track_prev: Vec::new(),
             track_zoom: TRACK_ZOOM_DEFAULT,
@@ -2345,6 +2419,8 @@ enum LastDir {
     VideoMusic,
     /// 影片模組：轉檔輸出的影片
     VideoOutput,
+    /// 影片模組：疊在影片上的圖片（標誌、貼圖之類，通常不跟照片放一起）
+    VideoOverlay,
     /// 去煙霧模組：要處理的照片
     DehazePhotos,
     /// 去煙霧模組：「另存新檔」的存放資料夾
@@ -2386,11 +2462,12 @@ enum LastDir {
 impl LastDir {
     /// 全部的用途。加新欄位時記得補進來——測試會拿它檢查沒有兩個用途
     /// 共用同一個 config 欄位
-    const ALL: [LastDir; 20] = [
+    const ALL: [LastDir; 21] = [
         LastDir::VideoPhotos,
         LastDir::VideoProject,
         LastDir::VideoMusic,
         LastDir::VideoOutput,
+        LastDir::VideoOverlay,
         LastDir::DehazePhotos,
         LastDir::DehazeOutput,
         LastDir::DehazeOverlay,
@@ -2416,6 +2493,7 @@ impl LastDir {
             LastDir::VideoProject => "dir_video_project",
             LastDir::VideoMusic => "dir_video_music",
             LastDir::VideoOutput => "dir_video_output",
+            LastDir::VideoOverlay => "dir_video_overlay",
             LastDir::DehazePhotos => "dir_dehaze_photos",
             LastDir::DehazeOutput => "dir_dehaze_output",
             LastDir::DehazeOverlay => "dir_dehaze_overlay",
@@ -2441,7 +2519,7 @@ impl LastDir {
     fn module_mates(self) -> &'static [LastDir] {
         use LastDir::*;
         match self {
-            VideoPhotos | VideoOutput | VideoProject | VideoMusic => {
+            VideoPhotos | VideoOutput | VideoProject | VideoMusic | VideoOverlay => {
                 &[VideoPhotos, VideoOutput, VideoProject]
             }
             DehazePhotos | DehazeOutput | DehazeProject | DehazeOverlay => {
@@ -3625,6 +3703,145 @@ fn drawtext_filter(
     if let Some((a, b)) = enable {
         f.push_str(&format!(":enable='between(t,{a:.3},{b:.3})'"));
     }
+    f
+}
+
+/// 疊圖是不是 GIF（看副檔名；只有它要當動畫處理）
+fn is_gif_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+/// 疊圖預覽貼圖的長邊上限。靜態圖多半是標誌，1024 放大到半個畫面還夠清楚
+const OVERLAY_PREVIEW_EDGE: u32 = 1024;
+/// GIF 預覽每秒幾格、最多幾格、長邊上限（一串格子全放在記憶體裡，所以要壓小）
+const OVERLAY_GIF_FPS: f64 = 15.0;
+const OVERLAY_GIF_MAX_FRAMES: usize = 150;
+const OVERLAY_GIF_EDGE: u32 = 360;
+
+/// 疊圖預覽用的解碼結果：一張（靜態圖）或一串等間隔的格（GIF），以及原圖寬高比（寬÷高）
+type OverlayFrames = (Vec<egui::ColorImage>, f32);
+
+/// 疊圖預覽貼圖的狀態（依圖檔路徑快取在 [`App::overlay_tex`]）
+enum OverlayTex {
+    Loading,
+    /// 一張（靜態圖）或一串每秒 [`OVERLAY_GIF_FPS`] 格的貼圖，與原圖寬高比
+    Ready { frames: Vec<egui::TextureHandle>, aspect: f32 },
+    Failed(String),
+}
+
+/// 解碼一張疊圖給預覽用。靜態圖用 image 讀；GIF 交給 ffmpeg 展開成每秒
+/// [`OVERLAY_GIF_FPS`] 格——跟輸出用同一個解碼器，透明與疊格的處理才一致
+fn decode_overlay_preview(path: &Path) -> Result<OverlayFrames, String> {
+    if !is_gif_path(path) {
+        // 套 EXIF 方向：輸出時 ffmpeg 會自動轉正，預覽不轉的話直拍的圖會側躺
+        // （同 [`decode_thumbnail`]）
+        use image::ImageDecoder;
+        let err = |e: image::ImageError| format!("無法讀取圖片：{e}");
+        let mut decoder = image::ImageReader::open(path)
+            .map_err(|e| format!("無法讀取圖片：{e}"))?
+            .with_guessed_format()
+            .map_err(|e| format!("無法讀取圖片：{e}"))?
+            .into_decoder()
+            .map_err(err)?;
+        let orientation = decoder.orientation().map_err(err)?;
+        let mut img = image::DynamicImage::from_decoder(decoder).map_err(err)?;
+        img.apply_orientation(orientation);
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let img = if w.max(h) > OVERLAY_PREVIEW_EDGE {
+            img.thumbnail(OVERLAY_PREVIEW_EDGE, OVERLAY_PREVIEW_EDGE)
+        } else {
+            img
+        };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        return Ok((
+            vec![egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())],
+            w as f32 / h as f32,
+        ));
+    }
+    // GIF 的畫布大小在檔頭第 6~9 位元組（小端序的寬、高）
+    let head = {
+        use std::io::Read;
+        let mut b = [0u8; 10];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut b))
+            .map_err(|e| format!("無法讀取圖片：{e}"))?;
+        b
+    };
+    if &head[0..3] != b"GIF" {
+        return Err("不是 GIF 檔".into());
+    }
+    let w = u16::from_le_bytes([head[6], head[7]]).max(1) as u32;
+    let h = u16::from_le_bytes([head[8], head[9]]).max(1) as u32;
+    let s = (OVERLAY_GIF_EDGE as f64 / w.max(h) as f64).min(1.0);
+    let (pw, ph) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
+    let mut cmd = FfmpegCommand::new();
+    cmd.input(path.to_string_lossy())
+        .args([
+            "-vf",
+            &format!("fps={OVERLAY_GIF_FPS},scale={pw}:{ph}:flags=bilinear,format=rgba"),
+        ])
+        .args(["-frames:v", &OVERLAY_GIF_MAX_FRAMES.to_string()])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+        .output("-");
+    let mut frames = Vec::new();
+    let mut error_log: Vec<String> = Vec::new();
+    let mut child = cmd.spawn().map_err(|e| format!("FFmpeg 啟動失敗：{e}"))?;
+    let iter = child.iter().map_err(|e| format!("FFmpeg 輸出讀取失敗：{e}"))?;
+    for event in iter {
+        use ffmpeg_sidecar::event::LogLevel;
+        match event {
+            FfmpegEvent::OutputFrame(f) => {
+                let size = [f.width as usize, f.height as usize];
+                if f.data.len() == size[0] * size[1] * 4 {
+                    frames.push(egui::ColorImage::from_rgba_unmultiplied(size, &f.data));
+                }
+            }
+            FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, msg) => error_log.push(msg),
+            _ => {}
+        }
+    }
+    let _ = child.wait();
+    if frames.is_empty() {
+        return Err(if error_log.is_empty() { "GIF 解碼失敗".into() } else { error_log.join("\n") });
+    }
+    Ok((frames, w as f32 / h as f32))
+}
+
+/// 一張疊圖的 filter_complex 片段：把 ffmpeg 第 `input` 個輸入縮到畫面寬的 `im.w` 倍
+/// （高度照圖片比例）、套不透明度與旋轉，以 (im.x, im.y) 為中心疊到 `cur` 上，
+/// 只在 `window` 這段時間顯示，結果標成 `next`。
+///
+/// 靜態圖只有一格，overlay 會一直沿用它（eof_action 預設 repeat）。
+/// GIF 的時間軸平移到它出現的那一刻，出現時才從第一格開始動
+fn image_overlay_filter(
+    im: &ImageJob,
+    input: usize,
+    (w, h): (u32, u32),
+    (a, b): (f64, f64),
+    cur: &str,
+    tag: &str,
+    next: &str,
+) -> String {
+    let pw = ((im.w as f64 * w as f64).round() as i64).max(2);
+    let mut f = format!("[{input}:v]");
+    if is_gif_path(&im.path) {
+        f.push_str(&format!("setpts=PTS-STARTPTS+{a:.3}/TB,"));
+    }
+    f.push_str(&format!("format=rgba,scale={pw}:-1"));
+    if im.opacity < 0.995 {
+        f.push_str(&format!(",colorchannelmixer=aa={:.3}", im.opacity.clamp(0.0, 1.0)));
+    }
+    if im.rot.abs() >= 0.5 {
+        // 畫布放大到轉完的外接矩形，四個角才不會被切掉
+        let rad = (im.rot as f64).to_radians();
+        f.push_str(&format!(",rotate={rad:.6}:ow=rotw({rad:.6}):oh=roth({rad:.6}):c=none"));
+    }
+    let cx = im.x as f64 * w as f64;
+    let cy = im.y as f64 * h as f64;
+    f.push_str(&format!(
+        "[{tag}];[{cur}][{tag}]overlay=x='{cx:.1}-w/2':y='{cy:.1}-h/2':enable='between(t,{a:.3},{b:.3})'[{next}];"
+    ));
     f
 }
 
@@ -4895,6 +5112,25 @@ const EYE_MIN_SCORE: f32 = 0.06;
 
 /// 解出原尺寸的照片給找眼睛用：照 EXIF 轉正、套上使用者的旋轉（與
 /// [`decode_for_track`] 同一個畫布，只是不縮小）
+/// 檢查主體框放大最多幾倍
+const PICK_ZOOM_MAX: f32 = 8.0;
+/// 放大用的清楚底圖長邊幾像素（約是預覽圖的三倍多；再大解一張要太久，換張會等）
+const PICK_DETAIL_EDGE: u32 = 3200;
+/// 清楚底圖留幾張（一張 3200 寬約 27MB 顯示記憶體）
+const PICK_DETAIL_KEEP: usize = 3;
+
+/// 放大檢查主體框用的底圖：原圖套 EXIF 方向、縮到長邊 [`PICK_DETAIL_EDGE`]、再照拉直/轉向
+/// 轉成跟框同一塊畫布（同 [`decode_for_track`]）
+fn decode_pick_detail(path: &Path, crop: Crop) -> Option<egui::ColorImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    let small = edit::apply_rotate(img.thumbnail(PICK_DETAIL_EDGE, PICK_DETAIL_EDGE).to_rgb8(), crop);
+    Some(egui::ColorImage::from_rgb([small.width() as usize, small.height() as usize], small.as_raw()))
+}
+
 fn decode_full_for_track(path: &Path, crop: Crop) -> Option<image::RgbImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
@@ -10092,6 +10328,17 @@ struct App {
     size_warn_hidden: Vec<PathBuf>,
     /// 「看下一張」輪到第幾張尺寸不一樣的
     size_warn_next: usize,
+    /// 檢查主體框時預覽放大幾倍（1＝整張）與畫面中心（照片上的相對座標）。主體小的時候
+    /// 放大了才好拖框（使用者要求）
+    pick_zoom: f32,
+    pick_c: egui::Pos2,
+    /// 畫面中心是對著哪一張的框擺的：換張時跟著那張的主體走
+    pick_for: Option<PathBuf>,
+    /// 放大時從原圖解的清楚底圖（最近幾張；預覽圖只有約 960 像素寬，放大會糊）
+    pick_detail: Vec<(PathBuf, egui::TextureHandle)>,
+    pick_detail_rx: Option<Receiver<(PathBuf, Option<egui::ColorImage>)>>,
+    /// 解不出清楚底圖的（壞檔），別一直重解
+    pick_detail_failed: HashSet<PathBuf>,
     /// 上次重讀「尺寸不一樣」那幾張的時間：使用者換回原檔時檔名不變，快取裡還是舊尺寸
     size_warn_recheck: f64,
     sub_entries: Vec<SubtitleEntry>,
@@ -10121,6 +10368,14 @@ struct App {
     music_fade: bool,
     sec_adjust_open: bool,
     sec_sub_open: bool,
+    /// 疊在影片上的圖片（見 [`ImageOverlay`]）與預覽中選取的那一張
+    img_overlays: Vec<ImageOverlay>,
+    sel_img: Option<usize>,
+    sec_img_open: bool,
+    /// 疊圖的預覽貼圖，依圖檔路徑快取；解碼在背景做，結果從 overlay_rx 收
+    overlay_tex: HashMap<PathBuf, OverlayTex>,
+    overlay_tx: std::sync::mpsc::Sender<(PathBuf, Result<OverlayFrames, String>)>,
+    overlay_rx: Receiver<(PathBuf, Result<OverlayFrames, String>)>,
     sec_track_open: bool,
     sec_fx_open: bool,
     /// 展開「主體追蹤」之前，「調色」是不是開著的（收起追蹤時照這份還原）
@@ -10201,6 +10456,7 @@ impl App {
         setup_chinese_fonts(&cc.egui_ctx, cjk_font);
         apply_theme(&cc.egui_ctx);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<ThumbMsg>();
+        let (overlay_tx, overlay_rx) = std::sync::mpsc::channel();
         // 常駐縮圖解碼工作池：閒置時停在 Condvar 上，有工作就喚醒，
         // 不再每批照片都重新建立執行緒
         let thumb_jobs: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)> =
@@ -10255,6 +10511,12 @@ impl App {
             dims_scan: None,
             size_warn_hidden: Vec::new(),
             size_warn_next: 0,
+            pick_zoom: 1.0,
+            pick_c: egui::pos2(0.5, 0.5),
+            pick_for: None,
+            pick_detail: Vec::new(),
+            pick_detail_rx: None,
+            pick_detail_failed: HashSet::new(),
             size_warn_recheck: 0.0,
             sub_entries: Vec::new(),
             sub_style: SubtitleStyle::default(),
@@ -10283,6 +10545,12 @@ impl App {
             // 框主體）。收起追蹤時調色會打開（見 adjust_open_before_track）
             sec_adjust_open: false,
             sec_sub_open: false,
+            img_overlays: Vec::new(),
+            sel_img: None,
+            sec_img_open: false,
+            overlay_tex: HashMap::new(),
+            overlay_tx,
+            overlay_rx,
             sec_track_open: true,
             sec_fx_open: false,
             adjust_open_before_track: true,
@@ -10426,6 +10694,164 @@ impl App {
             ctx.request_repaint();
         });
         self.dims_scan = Some(rx);
+    }
+
+    /// 檢查主體框時的放大檢視（使用者要求：主體小的時候放大了才好拖框）。
+    ///
+    /// Ctrl＋滾輪以游標處為中心放大縮小（不按 Ctrl 的滾輪照舊是換張）；右鍵或中鍵拖曳
+    /// 移動畫面（左鍵留給框）；換張時畫面中心跟著那張的框走，一張張看下去鳥都在眼前。
+    /// 放大後的底圖另外從原圖解（預覽圖只有約 960 像素寬）。回傳照片畫在螢幕上的矩形
+    /// （放大時比預覽卡片大，框照它換算）
+    #[allow(clippy::too_many_arguments)]
+    fn ui_pick_zoom(
+        &mut self,
+        ui: &mut egui::Ui,
+        resp: &egui::Response,
+        card: egui::Rect,
+        canvas: egui::Rect,
+        photo_rect: egui::Rect,
+        photo: &Path,
+        cur: Option<[f32; 4]>,
+        base_tex: Option<(egui::TextureHandle, bool)>,
+    ) -> egui::Rect {
+        let view = card.shrink(4.0);
+        let ctx = ui.ctx().clone();
+        // 照目前的倍數與中心算出照片畫在哪；中心夾住，放大時畫面不會移出照片外
+        let place = |z: f32, c: &mut egui::Pos2| -> egui::Rect {
+            let size = photo_rect.size() * z;
+            for (cv, half) in [(&mut c.x, view.width() / 2.0 / size.x), (&mut c.y, view.height() / 2.0 / size.y)] {
+                *cv = if half >= 0.5 { 0.5 } else { cv.clamp(half, 1.0 - half) };
+            }
+            egui::Rect::from_min_size(view.center() - egui::vec2(c.x * size.x, c.y * size.y), size)
+        };
+        let mut zoom_at = |app: &mut Self, factor: f32, at: egui::Pos2| {
+            let old = place(app.pick_zoom, &mut app.pick_c);
+            let u = (at - old.min) / old.size();
+            let z = (app.pick_zoom * factor).clamp(1.0, PICK_ZOOM_MAX);
+            if z <= 1.001 {
+                app.pick_zoom = 1.0;
+                app.pick_c = egui::pos2(0.5, 0.5);
+                return;
+            }
+            let size = photo_rect.size() * z;
+            let min = at - egui::vec2(u.x * size.x, u.y * size.y);
+            app.pick_zoom = z;
+            app.pick_c = ((view.center() - min) / size).to_pos2();
+            // 這張已經對過中心了，別在下一幀又被「跟著主體」拉回去
+            app.pick_for = Some(photo.to_path_buf());
+        };
+        // Ctrl＋滾輪
+        if let Some(q) = resp.hover_pos() {
+            let (wheel, ctrl) = ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.ctrl));
+            if ctrl && wheel != 0.0 {
+                zoom_at(self, if wheel > 0.0 { 1.25 } else { 1.0 / 1.25 }, q);
+            }
+        }
+        // 換張：畫面中心擺到這張的框上
+        if self.pick_zoom > 1.0 && self.pick_for.as_deref() != Some(photo) {
+            if let Some(r) = cur {
+                self.pick_c = egui::pos2((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+            }
+            self.pick_for = Some(photo.to_path_buf());
+        }
+        // 右鍵或中鍵拖曳：移動畫面
+        let mut vr = place(self.pick_zoom, &mut self.pick_c);
+        if self.pick_zoom > 1.0 && (resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle)) {
+            let d = resp.drag_delta();
+            self.pick_c -= egui::vec2(d.x / vr.width(), d.y / vr.height());
+            vr = place(self.pick_zoom, &mut self.pick_c);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if self.pick_zoom > 1.0 {
+            // 蓋掉原本整張的預覽，換成放大的那一塊
+            let p = ui.painter().with_clip_rect(view);
+            p.rect_filled(card.shrink(1.0), 10, theme::PREVIEW_BG);
+            let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            if let Some((_, t)) = self.pick_detail.iter().find(|(q, _)| q == photo) {
+                p.image(t.id(), vr, full, egui::Color32::WHITE);
+            } else if let Some((t, is_preview)) = base_tex {
+                // 清楚的還沒解好：先拿預覽圖放大頂著（預覽圖是含補邊的整個畫布，只取照片那塊）
+                let uv = if is_preview {
+                    let a = (photo_rect.min - canvas.min) / canvas.size();
+                    let b = (photo_rect.max - canvas.min) / canvas.size();
+                    egui::Rect::from_min_max(a.to_pos2(), b.to_pos2())
+                } else {
+                    full
+                };
+                p.image(t.id(), vr, uv, egui::Color32::WHITE);
+            }
+            self.want_pick_detail(&ctx);
+        }
+        // 右上角的倍數與按鈕（看得到才知道可以放大）
+        let bar = egui::Rect::from_min_size(egui::pos2(view.right() - 250.0, view.top() + 6.0), egui::vec2(244.0, 26.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        egui::Frame::default()
+            .fill(egui::Color32::from_black_alpha(160))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("＋").on_hover_text("放大（Ctrl＋滾輪也可以）").clicked() {
+                        zoom_at(self, 1.5, view.center());
+                    }
+                    ui.label(egui::RichText::new(format!("🔍 {:.1}×", self.pick_zoom)).color(theme::TEXT));
+                    if ui.small_button("－").on_hover_text("縮小").clicked() {
+                        zoom_at(self, 1.0 / 1.5, view.center());
+                    }
+                    if self.pick_zoom > 1.0 && ui.small_button("整張").on_hover_text("回到整張").clicked() {
+                        self.pick_zoom = 1.0;
+                        self.pick_c = egui::pos2(0.5, 0.5);
+                    }
+                });
+            })
+            .response
+            .on_hover_text("Ctrl＋滾輪放大縮小 · 右鍵或中鍵拖曳移動畫面 · 換張時畫面跟著主體框");
+        if self.pick_zoom > 1.0 {
+            vr = place(self.pick_zoom, &mut self.pick_c);
+        }
+        vr
+    }
+
+    /// 放大檢查主體框時要用的清楚底圖：目前這張沒有就解，解好了順便解下一張
+    /// （一張張往後看時換過去就是清楚的）。最多留 [`PICK_DETAIL_KEEP`] 張
+    fn want_pick_detail(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.pick_detail_rx {
+            match rx.try_recv() {
+                Ok((p, img)) => {
+                    self.pick_detail_rx = None;
+                    if let Some(img) = img {
+                        let t = ctx.load_texture("pick_detail", img, Default::default());
+                        self.pick_detail.retain(|(q, _)| *q != p);
+                        self.pick_detail.push((p, t));
+                        if self.pick_detail.len() > PICK_DETAIL_KEEP {
+                            drop(self.pick_detail.remove(0));
+                        }
+                    } else {
+                        // 解不出來（壞檔）也記一筆空的，別一直重解：用預覽圖頂著
+                        self.pick_detail_failed.insert(p);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pick_detail_rx = None,
+            }
+        }
+        let Some(i) = self.preview_selected else { return };
+        let todo = [Some(i), i.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|k| self.photos.get(k))
+            .find(|p| !self.pick_detail.iter().any(|(q, _)| q == *p) && !self.pick_detail_failed.contains(*p))
+            .cloned();
+        let Some(p) = todo else { return };
+        let crop = self.effective_adj(&p).crop;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pick_detail_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let img = decode_pick_detail(&p, crop);
+            let _ = tx.send((p, img));
+            ctx.request_repaint();
+        });
     }
 
     /// 照片轉影片工作區上方那條「有幾張尺寸跟其他張不一樣」的提醒（見 [`odd_sizes`]）
@@ -11670,15 +12096,15 @@ impl App {
         let selected_path = self
             .preview_selected
             .and_then(|i| self.photos.get(i).cloned());
-        // 文字段落同理：以 1-based 照片編號綁定，排序前先記下起訖照片的路徑，
+        // 文字段落與疊圖同理：以 1-based 照片編號綁定，排序前先記下起訖照片的路徑，
         // 排序後找回新編號，段落才會跟著照片走、不會靜默套到別張照片上
+        let at = |n: usize| n.checked_sub(1).and_then(|i| old_photos.get(i).cloned());
         let entry_paths: Vec<(Option<PathBuf>, Option<PathBuf>)> = self
             .sub_entries
             .iter()
-            .map(|e| {
-                let at = |n: usize| n.checked_sub(1).and_then(|i| old_photos.get(i).cloned());
-                (at(e.start), at(e.end))
-            })
+            .map(|e| (e.start, e.end))
+            .chain(self.img_overlays.iter().map(|o| (o.start, o.end)))
+            .map(|(s, e)| (at(s), at(e)))
             .collect();
         natural_sort(&mut self.photos);
         if let Some(p) = selected_path {
@@ -11687,12 +12113,17 @@ impl App {
         if !entry_paths.is_empty() {
             let new_pos: HashMap<&PathBuf, usize> =
                 self.photos.iter().enumerate().map(|(i, p)| (p, i)).collect();
-            for (e, (sp, ep)) in self.sub_entries.iter_mut().zip(entry_paths) {
+            let ranges = self
+                .sub_entries
+                .iter_mut()
+                .map(|e| (&mut e.start, &mut e.end))
+                .chain(self.img_overlays.iter_mut().map(|o| (&mut o.start, &mut o.end)));
+            for ((start, end), (sp, ep)) in ranges.zip(entry_paths) {
                 if let Some(i) = sp.as_ref().and_then(|p| new_pos.get(p)) {
-                    e.start = i + 1;
+                    *start = i + 1;
                 }
                 if let Some(i) = ep.as_ref().and_then(|p| new_pos.get(p)) {
-                    e.end = i + 1;
+                    *end = i + 1;
                 }
             }
         }
@@ -11789,6 +12220,8 @@ impl App {
         self.sub_entries.clear();
         self.sel_text = None;
         self.native_res_cache = None;
+        self.img_overlays.clear();
+        self.sel_img = None;
         self.dims_cache.clear();
         // 清掉還在排隊的解碼工作，工作池不再為已移除的照片做白工
         self.thumb_jobs.0.lock().unwrap().clear();
@@ -11835,19 +12268,28 @@ impl App {
         let rn = i + 1;
         let mut removed_entries: Vec<usize> = Vec::new();
         for (k, e) in self.sub_entries.iter_mut().enumerate() {
-            if e.start > rn {
-                e.start -= 1;
-            }
-            if e.end >= rn {
-                e.end -= 1;
-            }
-            if e.end < e.start {
+            if !shift_range_after_remove(&mut e.start, &mut e.end, rn) {
                 removed_entries.push(k);
             }
         }
         for k in removed_entries.into_iter().rev() {
             self.sub_entries.remove(k);
             self.sel_text = match self.sel_text {
+                Some(s) if s == k => None,
+                Some(s) if s > k => Some(s - 1),
+                other => other,
+            };
+        }
+        // 疊圖同理
+        let mut removed_imgs: Vec<usize> = Vec::new();
+        for (k, o) in self.img_overlays.iter_mut().enumerate() {
+            if !shift_range_after_remove(&mut o.start, &mut o.end, rn) {
+                removed_imgs.push(k);
+            }
+        }
+        for k in removed_imgs.into_iter().rev() {
+            self.img_overlays.remove(k);
+            self.sel_img = match self.sel_img {
                 Some(s) if s == k => None,
                 Some(s) if s > k => Some(s - 1),
                 other => other,
@@ -12124,6 +12566,8 @@ impl App {
             sub_outline_w: self.sub_style.outline_w,
             sub_outline_color: self.sub_style.outline_color.to_array(),
             sub_boxed: self.sub_style.boxed,
+            sub_italic: self.sub_style.italic,
+            img_overlays: self.img_overlays.clone(),
             // 框依照片順序輸出，同一份專案每次存檔的內容才穩定（同 adj_overrides）
             track_boxes: self
                 .photos
@@ -12230,6 +12674,8 @@ impl App {
         self.sub_entries.clear();
         self.sub_style = SubtitleStyle::default();
         self.sel_text = None;
+        self.img_overlays.clear();
+        self.sel_img = None;
         self.transition = Transition::None;
         self.ken_burns = false;
         self.music_path = None;
@@ -12423,6 +12869,7 @@ impl App {
             outline_w: pf.sub_outline_w.clamp(0, 8),
             outline_color: from_rgba(pf.sub_outline_color),
             boxed: pf.sub_boxed,
+            italic: pf.sub_italic,
         };
         self.sel_text = None;
         self.transition = Transition::from_id(&pf.transition).unwrap_or(Transition::None);
@@ -12435,12 +12882,30 @@ impl App {
         self.music_path = music.filter(|p| p.is_file());
         self.music_volume = pf.music_volume.clamp(0, 200);
         self.music_fade = pf.music_fade;
+        // 疊圖：圖檔照專案搬動的方式接回來，綁定的照片全遺失或圖檔不見的就丟掉
+        let mut img_missing = 0usize;
+        self.img_overlays = pf
+            .img_overlays
+            .into_iter()
+            .filter_map(|mut o| {
+                let (ns, ne) = remap_entry_after_filter(o.start, o.end, orig_n, &kept_before)?;
+                o.start = ns;
+                o.end = ne;
+                o.path = relocated(&o.path, &reloc);
+                if !o.path.is_file() {
+                    img_missing += 1;
+                    return None;
+                }
+                Some(o.clamped())
+            })
+            .collect();
+        self.sel_img = None;
 
         if !self.photos.is_empty() {
             self.preview_selected = Some(0);
             self.mark_preview_dirty();
         }
-        if missing > 0 || music_missing {
+        if missing > 0 || music_missing || img_missing > 0 {
             let mut lines = Vec::new();
             if missing > 0 {
                 lines.push(format!(
@@ -12449,6 +12914,9 @@ impl App {
             }
             if music_missing {
                 lines.push("背景音樂檔已不在原路徑，已清除音樂設定。".into());
+            }
+            if img_missing > 0 {
+                lines.push(format!("有 {img_missing} 張疊在影片上的圖片已不在原路徑，已移除。"));
             }
             message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
@@ -12865,6 +13333,22 @@ impl App {
                         y: e.y,
                         size: e.size,
                         rot: e.rot,
+                    })
+                })
+                .collect(),
+            images: self
+                .img_overlays
+                .iter()
+                .filter_map(|o| {
+                    clamp_subtitle_range(o.start, o.end, total).map(|(s, e)| ImageJob {
+                        path: o.path.clone(),
+                        s,
+                        e,
+                        x: o.x,
+                        y: o.y,
+                        w: o.w,
+                        rot: o.rot,
+                        opacity: o.opacity,
                     })
                 })
                 .collect(),
@@ -14288,6 +14772,10 @@ impl App {
                         ui.add_space(14.0);
                         ui.separator();
                         ui.add_space(10.0);
+                        self.ui_image_section(ui);
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(10.0);
                         self.ui_fx_section(ui);
                         ui.add_space(8.0);
                     });
@@ -15268,10 +15756,200 @@ impl App {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("外框").color(theme::TEXT_WEAK));
                         ui.color_edit_button_srgba(&mut self.sub_style.outline_color);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.sub_style.italic, "斜體");
                         ui.add_space(10.0);
                         ui.checkbox(&mut self.sub_style.boxed, "半透明底框");
                     });
                 });
+        }
+    }
+
+    /// 加一張疊圖：從目前看的這張顯示到最後一張，選起來讓把手直接出現
+    fn video_add_overlay(&mut self, path: PathBuf) {
+        let total = self.photos.len().max(1);
+        let start = self.preview_selected.map(|i| i + 1).unwrap_or(1);
+        // 連續加好幾張若都落在同一處會完全疊住，依現有張數往左下錯開
+        let n = (self.img_overlays.len() % 5) as f32;
+        self.img_overlays.push(ImageOverlay {
+            path,
+            start,
+            end: total,
+            x: (0.85 - n * 0.06).clamp(0.1, 0.9),
+            y: (0.15 + n * 0.06).clamp(0.1, 0.9),
+            ..ImageOverlay::default()
+        });
+        self.sel_img = Some(self.img_overlays.len() - 1);
+        self.sel_text = None;
+        self.sec_img_open = true; // 收合時加入 → 自動展開
+    }
+
+    fn ui_image_section(&mut self, ui: &mut egui::Ui) {
+        let total = self.photos.len().max(1);
+        let mut pick = false;
+        let mut paste = false;
+        ui.horizontal(|ui| {
+            section_toggle(ui, "圖片", &mut self.sec_img_open);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("📋 貼上")
+                    .on_hover_text("把剪貼簿裡的圖片（截圖、從網頁或其他軟體「複製圖片」）疊上去")
+                    .clicked()
+                {
+                    paste = true;
+                }
+                if ui
+                    .small_button("＋ 加入圖片")
+                    .on_hover_text("JPG、PNG、GIF、WebP、BMP；GIF 在影片裡會動，PNG 的透明會保留")
+                    .clicked()
+                {
+                    pick = true;
+                }
+            });
+        });
+        if pick {
+            if let Some(p) = dir_dialog(LastDir::VideoOverlay)
+                .add_filter("圖片", &OVERLAY_EXTS)
+                .set_title("選擇要疊在影片上的圖片")
+                .pick_file()
+            {
+                remember_dir(LastDir::VideoOverlay, &p);
+                self.video_add_overlay(p);
+            }
+        }
+        if paste {
+            match clipboard_image_to_saved() {
+                Ok(p) => self.video_add_overlay(p),
+                Err(e) => {
+                    message_dialog()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("貼上圖片")
+                        .set_description(e)
+                        .show();
+                }
+            }
+        }
+        if !self.sec_img_open {
+            return;
+        }
+        ui.label(
+            egui::RichText::new("標誌、貼圖、簽名…疊在影片上。在中央預覽直接拖曳圖片調整位置；點選圖片可縮放與旋轉")
+                .size(11.0)
+                .color(theme::TEXT_WEAK),
+        );
+        ui.add_space(8.0);
+
+        let mut remove: Option<usize> = None;
+        let mut select: Option<usize> = None;
+        for (k, o) in self.img_overlays.iter_mut().enumerate() {
+            let selected = self.sel_img == Some(k);
+            let failed = match self.overlay_tex.get(&o.path) {
+                Some(OverlayTex::Failed(e)) => Some(e.clone()),
+                _ => None,
+            };
+            ui.push_id(("img_overlay", k), |ui| {
+                egui::Frame::default()
+                    .fill(theme::CARD)
+                    .corner_radius(8)
+                    .stroke(if selected {
+                        egui::Stroke::new(1.5, theme::ACCENT)
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = o
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let short: String = if name.chars().count() > 18 {
+                                name.chars().take(17).chain(std::iter::once('…')).collect()
+                            } else {
+                                name.clone()
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(short)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(theme::ACCENT),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(format!("{}\n點一下在預覽中選取這張圖片", o.path.display()))
+                                .clicked()
+                            {
+                                select = Some(k);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("🗑").on_hover_text("移除這張圖片").clicked() {
+                                        remove = Some(k);
+                                    }
+                                },
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("第").size(12.0).color(theme::TEXT_WEAK));
+                            let r1 = ui.add(egui::DragValue::new(&mut o.start).range(1..=total));
+                            ui.label(egui::RichText::new("到").size(12.0).color(theme::TEXT_WEAK));
+                            let r2 = ui.add(egui::DragValue::new(&mut o.end).range(1..=total));
+                            ui.label(egui::RichText::new("張").size(12.0).color(theme::TEXT_WEAK));
+                            if (r1.changed() || r2.changed()) && o.end < o.start {
+                                o.end = o.start;
+                            }
+                        });
+                        if let Some(e) = failed {
+                            ui.colored_label(theme::ERROR, format!("無法讀取這張圖片：{e}"));
+                        }
+                        // 大小以「寬度佔畫面寬度的百分比」表示，與輸出同一把尺；
+                        // 只在拉動時寫回，預覽上拖角落縮放的細微值才不會被四捨五入掉
+                        let mut pct = (o.w * 100.0).round() as i32;
+                        let before = pct;
+                        slider_row(
+                            ui,
+                            &mut pct,
+                            (OVERLAY_W_MIN * 100.0) as i32,
+                            (OVERLAY_W_MAX * 100.0) as i32,
+                            "大小",
+                        );
+                        if pct != before {
+                            o.w = pct as f32 / 100.0;
+                        }
+                        rot_slider_row(ui, "img_rot", &mut o.rot);
+                        let mut op = (o.opacity * 100.0).round() as i32;
+                        let before = op;
+                        slider_row(ui, &mut op, 5, 100, "不透明度");
+                        if op != before {
+                            o.opacity = op as f32 / 100.0;
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(k) = select {
+            self.sel_img = Some(k);
+            self.sel_text = None;
+        }
+        if let Some(k) = remove {
+            self.img_overlays.remove(k);
+            self.sel_img = match self.sel_img {
+                Some(s) if s == k => None,
+                Some(s) if s > k => Some(s - 1),
+                other => other,
+            };
+        }
+        if self.img_overlays.is_empty() {
+            ui.label(
+                egui::RichText::new("尚未加入圖片，點右上「＋ 加入圖片」或「📋 貼上」開始")
+                    .size(11.5)
+                    .color(theme::TEXT_WEAK),
+            );
         }
     }
 
@@ -15884,12 +16562,16 @@ impl App {
                 };
                 // 每張各自記自己的框：切到別張看到的就是那張的框
                 let shown = self.track.box_of(&photo);
-                let (next, done) = track_overlay(
-                    ui,
-                    &bg_resp,
-                    photo_rect,
-                    shown.map(|s| s.rect),
-                );
+                let base_tex = self.preview_tex.clone().map(|t| (t, true)).or(placeholder.clone().map(|t| (t, false)));
+                let vr = self.ui_pick_zoom(ui, &bg_resp, rect, ir, photo_rect, &photo, shown.map(|s| s.rect), base_tex);
+                let view = rect.shrink(4.0);
+                let (next, done) = ui
+                    .scope(|ui| {
+                        // 放大時框也只畫在預覽卡片裡
+                        ui.set_clip_rect(view.intersect(ui.clip_rect()));
+                        track_overlay(ui, &bg_resp, vr, shown.map(|s| s.rect))
+                    })
+                    .inner;
                 if let Some(r) = next {
                     self.track_set_subject(photo, r);
                 }
@@ -15902,10 +16584,13 @@ impl App {
             // 文字即時繪製與互動編輯（拖曳移動、角落縮放、旋轉把手）。
             // 裁切中不畫：兩者都靠同一片畫布的左鍵，拖起來會互相搶
             if let Some(ir) = img_rect_opt {
+                // 疊圖先畫、文字後畫：文字在最上層，重疊時也是文字先接到滑鼠
+                self.ui_image_overlay(ui, rect, ir);
                 self.ui_text_overlay(ui, rect, ir);
             }
             if bg_resp.clicked() {
                 self.sel_text = None;
+                self.sel_img = None;
             }
         }
 
@@ -15913,7 +16598,9 @@ impl App {
 
         // 滾輪在預覽區上：切換上一張／下一張。
         // 縮圖列不走這裡——那邊的滾輪是左右捲整排（見下面的膠卷）
-        if ui.rect_contains_pointer(rect) {
+        // 檢查主體框時 Ctrl＋滾輪是放大縮小（見 ui_pick_zoom），不換張
+        let zooming = self.track.picking && ctx.input(|i| i.modifiers.ctrl);
+        if ui.rect_contains_pointer(rect) && !zooming {
             self.wheel_accum += ctx.input(|i| i.raw_scroll_delta.y + i.raw_scroll_delta.x);
             const STEP: f32 = 40.0;
             while self.wheel_accum >= STEP {
@@ -16236,7 +16923,10 @@ impl App {
                 style.color,
                 f32::INFINITY,
             );
+            let galley = if style.italic { shear_galley(galley) } else { galley };
             let half = galley.size() / 2.0;
+            // 斜體多斜出去的那一截也要算進點擊範圍與選取框
+            let hit = italic_half(half, style.italic);
             let center = img.min + egui::vec2(ex * img.width(), ey * img.height());
             let angle = erot.to_radians();
 
@@ -16252,7 +16942,7 @@ impl App {
                     egui::vec2(-ext.x, ext.y),
                 ]
                 .into_iter()
-                .map(|v| center + rot_vec(v, angle))
+                .map(|v| center + rot_vec(italic_skew(v, style.italic), angle))
                 .collect();
                 p.add(egui::Shape::convex_polygon(
                     corners,
@@ -16291,8 +16981,8 @@ impl App {
 
             // 主體互動：以旋轉後的外接矩形當點擊/拖曳範圍
             let bb_ext = egui::vec2(
-                half.x * angle.cos().abs() + half.y * angle.sin().abs(),
-                half.x * angle.sin().abs() + half.y * angle.cos().abs(),
+                hit.x * angle.cos().abs() + hit.y * angle.sin().abs(),
+                hit.x * angle.sin().abs() + hit.y * angle.cos().abs(),
             ) + egui::vec2(6.0, 6.0);
             let bbox = egui::Rect::from_center_size(center, bb_ext * 2.0);
             let id = ui.id().with(("free_text", k));
@@ -16302,6 +16992,7 @@ impl App {
             }
             if resp.clicked() || resp.drag_started() {
                 self.sel_text = Some(k);
+                self.sel_img = None;
             }
             if resp.dragged() {
                 let d = resp.drag_delta();
@@ -16312,7 +17003,7 @@ impl App {
 
             // 選取框與把手
             if self.sel_text == Some(k) {
-                let ext = half + egui::vec2(8.0, 8.0);
+                let ext = hit + egui::vec2(8.0, 8.0);
                 let corners_local = [
                     egui::vec2(-ext.x, -ext.y),
                     egui::vec2(ext.x, -ext.y),
@@ -16400,6 +17091,210 @@ impl App {
                             }
                             self.sub_entries[k].rot = deg;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 收背景解好的疊圖預覽，換成貼圖；不再被任何疊圖用到的貼圖順手放掉
+    fn poll_overlay_tex(&mut self, ctx: &egui::Context) {
+        while let Ok((path, res)) = self.overlay_rx.try_recv() {
+            let st = match res {
+                Ok((imgs, aspect)) => OverlayTex::Ready {
+                    frames: imgs
+                        .into_iter()
+                        .map(|c| ctx.load_texture("video_overlay", c, egui::TextureOptions::LINEAR))
+                        .collect(),
+                    aspect,
+                },
+                Err(e) => OverlayTex::Failed(e),
+            };
+            self.overlay_tex.insert(path, st);
+        }
+        let used = &self.img_overlays;
+        self.overlay_tex.retain(|p, _| used.iter().any(|o| &o.path == p));
+    }
+
+    /// 疊圖現在該畫的那一格（GIF 依時間輪播）與原圖寬高比。
+    /// 還沒解碼就排進背景解碼、先回 None（解好會自己要求重畫）
+    fn overlay_frame(&mut self, ctx: &egui::Context, path: &Path) -> Option<(egui::TextureId, f32)> {
+        match self.overlay_tex.get(path) {
+            None => {
+                self.overlay_tex.insert(path.to_path_buf(), OverlayTex::Loading);
+                let tx = self.overlay_tx.clone();
+                let p = path.to_path_buf();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let r = decode_overlay_preview(&p);
+                    let _ = tx.send((p, r));
+                    ctx.request_repaint();
+                });
+                None
+            }
+            Some(OverlayTex::Ready { frames, aspect }) if !frames.is_empty() => {
+                let k = if frames.len() > 1 {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        1.0 / OVERLAY_GIF_FPS,
+                    ));
+                    let t = ctx.input(|i| i.time);
+                    (t * OVERLAY_GIF_FPS) as usize % frames.len()
+                } else {
+                    0
+                };
+                Some((frames[k].id(), *aspect))
+            }
+            _ => None,
+        }
+    }
+
+    /// 預覽區的疊圖：與文字同一套操作（拖曳＝移動、角落＝縮放、頂部圓形把手＝旋轉）。
+    /// 畫在文字之前，文字永遠在最上面——與輸出時的順序一致
+    fn ui_image_overlay(&mut self, ui: &mut egui::Ui, card: egui::Rect, img: egui::Rect) {
+        self.poll_overlay_tex(ui.ctx());
+        let Some(cur_idx) = self.preview_selected else { return };
+        let cur = cur_idx + 1;
+        let p = ui.painter().with_clip_rect(img);
+        let chrome = ui.painter().with_clip_rect(card);
+        for k in 0..self.img_overlays.len() {
+            let o = self.img_overlays[k].clone();
+            if !(o.start..=o.end).contains(&cur) {
+                continue;
+            }
+            let Some((tex, aspect)) = self.overlay_frame(ui.ctx(), &o.path) else {
+                continue;
+            };
+            let half = egui::vec2(o.w * img.width(), o.w * img.width() / aspect.max(0.01)) / 2.0;
+            let center = img.min + egui::vec2(o.x * img.width(), o.y * img.height());
+            let angle = o.rot.to_radians();
+            let corner = |v: egui::Vec2| center + rot_vec(v, angle);
+            let quad = [
+                corner(egui::vec2(-half.x, -half.y)),
+                corner(egui::vec2(half.x, -half.y)),
+                corner(egui::vec2(half.x, half.y)),
+                corner(egui::vec2(-half.x, half.y)),
+            ];
+            // 旋轉過的貼圖：egui 沒有現成的 API，直接送四個頂點
+            let uv = [
+                egui::pos2(0.0, 0.0),
+                egui::pos2(1.0, 0.0),
+                egui::pos2(1.0, 1.0),
+                egui::pos2(0.0, 1.0),
+            ];
+            let tint = egui::Color32::from_white_alpha((o.opacity.clamp(0.0, 1.0) * 255.0) as u8);
+            let mut mesh = egui::Mesh::with_texture(tex);
+            for i in 0..4 {
+                mesh.vertices.push(egui::epaint::Vertex { pos: quad[i], uv: uv[i], color: tint });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            p.add(egui::Shape::mesh(mesh));
+
+            // 主體互動：以旋轉後的外接矩形當點擊/拖曳範圍
+            let bb = egui::vec2(
+                half.x * angle.cos().abs() + half.y * angle.sin().abs(),
+                half.x * angle.sin().abs() + half.y * angle.cos().abs(),
+            );
+            let id = ui.id().with(("video_image", k));
+            let resp = ui.interact(
+                egui::Rect::from_center_size(center, bb * 2.0),
+                id,
+                egui::Sense::click_and_drag(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            }
+            if resp.clicked() || resp.drag_started() {
+                self.sel_img = Some(k);
+                self.sel_text = None;
+            }
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                let e = &mut self.img_overlays[k];
+                e.x = (e.x + d.x / img.width()).clamp(0.0, 1.0);
+                e.y = (e.y + d.y / img.height()).clamp(0.0, 1.0);
+            }
+            if self.sel_img != Some(k) {
+                continue;
+            }
+            // 選取框與把手（畫法與文字那邊相同）
+            let ext = half + egui::vec2(6.0, 6.0);
+            let corners: Vec<egui::Pos2> = [
+                egui::vec2(-ext.x, -ext.y),
+                egui::vec2(ext.x, -ext.y),
+                egui::vec2(ext.x, ext.y),
+                egui::vec2(-ext.x, ext.y),
+            ]
+            .into_iter()
+            .map(corner)
+            .collect();
+            for i in 0..4 {
+                chrome.line_segment(
+                    [corners[i], corners[(i + 1) % 4]],
+                    egui::Stroke::new(1.5, theme::ACCENT),
+                );
+            }
+            for (ci, c) in corners.iter().enumerate() {
+                let vis = egui::Rect::from_center_size(*c, egui::vec2(9.0, 9.0));
+                chrome.rect_filled(vis, 2, egui::Color32::WHITE);
+                chrome.rect_stroke(
+                    vis,
+                    2,
+                    egui::Stroke::new(1.5, theme::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                let hr = ui.interact(
+                    egui::Rect::from_center_size(*c, egui::vec2(14.0, 14.0)),
+                    id.with(("corner", ci)),
+                    egui::Sense::drag(),
+                );
+                if hr.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                }
+                if hr.dragged() {
+                    if let Some(ptr) = hr.interact_pointer_pos() {
+                        let prev = ptr - hr.drag_delta();
+                        let d0 = (prev - center).length();
+                        let d1 = (ptr - center).length();
+                        if d0 > 4.0 {
+                            let e = &mut self.img_overlays[k];
+                            e.w = (e.w * d1 / d0).clamp(OVERLAY_W_MIN, OVERLAY_W_MAX);
+                        }
+                    }
+                }
+            }
+            // 旋轉把手
+            let top_mid = corner(egui::vec2(0.0, -ext.y));
+            let handle = corner(egui::vec2(0.0, -ext.y - 22.0));
+            chrome.line_segment([top_mid, handle], egui::Stroke::new(1.5, theme::ACCENT));
+            chrome.circle_filled(handle, 5.5, theme::ACCENT);
+            chrome.circle_stroke(handle, 5.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+            let rr = ui.interact(
+                egui::Rect::from_center_size(handle, egui::vec2(16.0, 16.0)),
+                id.with("rotate"),
+                egui::Sense::drag(),
+            );
+            if rr.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if rr.dragged() {
+                if let Some(ptr) = rr.interact_pointer_pos() {
+                    let v = ptr - center;
+                    if v.length() > 4.0 {
+                        let mut deg = v.y.atan2(v.x).to_degrees() + 90.0;
+                        if deg > 180.0 {
+                            deg -= 360.0;
+                        }
+                        if deg < -180.0 {
+                            deg += 360.0;
+                        }
+                        // 靠近 45° 倍數時吸附
+                        for s in [-180.0f32, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0] {
+                            if (deg - s).abs() < 4.0 {
+                                deg = s;
+                                break;
+                            }
+                        }
+                        self.img_overlays[k].rot = deg;
                     }
                 }
             }
@@ -16763,6 +17658,7 @@ impl App {
             text_outline_w: s.text_style.outline_w,
             text_outline_color: s.text_style.outline_color.to_array(),
             text_boxed: s.text_style.boxed,
+            text_italic: s.text_style.italic,
             brush_size: s.brush_size,
             radial_invert: s.radial_invert,
             object_feather: s.object_feather,
@@ -16830,6 +17726,7 @@ impl App {
             outline_w: p.text_outline_w.clamp(0, 8),
             outline_color: color_from_rgba(p.text_outline_color),
             boxed: p.text_boxed,
+            italic: p.text_italic,
         };
         s.brush_size = p.brush_size.clamp(1, 100);
         s.radial_invert = p.radial_invert;
@@ -17986,7 +18883,10 @@ impl App {
                 style.color,
                 f32::INFINITY,
             );
+            let galley = if style.italic { shear_galley(galley) } else { galley };
             let half = galley.size() / 2.0;
+            // 斜體多斜出去的那一截也要算進點擊範圍與選取框
+            let hit = italic_half(half, style.italic);
             let center = img.min + egui::vec2(t.x * img.width(), t.y * img.height());
             let angle = t.rot.to_radians();
 
@@ -18001,7 +18901,7 @@ impl App {
                     egui::vec2(-ext.x, ext.y),
                 ]
                 .into_iter()
-                .map(|v| center + rot_vec(v, angle))
+                .map(|v| center + rot_vec(italic_skew(v, style.italic), angle))
                 .collect();
                 p.add(egui::Shape::convex_polygon(
                     corners,
@@ -18043,8 +18943,8 @@ impl App {
 
             // 主體互動：以旋轉後的外接矩形當點擊/拖曳範圍
             let bb = egui::vec2(
-                half.x * angle.cos().abs() + half.y * angle.sin().abs(),
-                half.x * angle.sin().abs() + half.y * angle.cos().abs(),
+                hit.x * angle.cos().abs() + hit.y * angle.sin().abs(),
+                hit.x * angle.sin().abs() + hit.y * angle.cos().abs(),
             ) + egui::vec2(6.0, 6.0);
             let id = ui.id().with(("smoke_text", k));
             let resp = ui.interact(
@@ -18071,7 +18971,7 @@ impl App {
                 continue;
             }
             // 選取框與把手
-            let ext = half + egui::vec2(8.0, 8.0);
+            let ext = hit + egui::vec2(8.0, 8.0);
             let corners: Vec<egui::Pos2> = [
                 egui::vec2(-ext.x, -ext.y),
                 egui::vec2(ext.x, -ext.y),
@@ -18647,6 +19547,9 @@ impl App {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("外框").color(theme::TEXT_WEAK));
                     ui.color_edit_button_srgba(&mut self.smoke.text_style.outline_color);
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.smoke.text_style.italic, "斜體");
                     ui.add_space(10.0);
                     ui.checkbox(&mut self.smoke.text_style.boxed, "半透明底框");
                 });
@@ -19271,6 +20174,7 @@ impl App {
             text_outline_w: m.text_style.outline_w,
             text_outline_color: m.text_style.outline_color.to_array(),
             text_boxed: m.text_style.boxed,
+            text_italic: m.text_style.italic,
             music_path: m.music_path.clone(),
             music_volume: m.music_volume,
             src_volume: m.src_volume,
@@ -19354,6 +20258,7 @@ impl App {
             outline_w: p.text_outline_w.clamp(0, 8),
             outline_color: color_from_rgba(p.text_outline_color),
             boxed: p.text_boxed,
+            italic: p.text_italic,
         };
         // 音樂檔可能已經被搬走或刪掉，不在就當作沒配樂
         // 音樂也可能跟著整個資料夾被搬走了（見 [`relocated`]）
@@ -21182,6 +22087,9 @@ impl App {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("外框").color(theme::TEXT_WEAK));
                         ui.color_edit_button_srgba(&mut self.movie.text_style.outline_color);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.movie.text_style.italic, "斜體");
                         ui.add_space(10.0);
                         ui.checkbox(&mut self.movie.text_style.boxed, "半透明底框");
                     });
@@ -21364,7 +22272,10 @@ impl App {
                 style.color,
                 f32::INFINITY,
             );
+            let galley = if style.italic { shear_galley(galley) } else { galley };
             let half = galley.size() / 2.0;
+            // 斜體多斜出去的那一截也要算進點擊範圍與選取框
+            let hit = italic_half(half, style.italic);
             let center = img.min + egui::vec2(t.x * img.width(), t.y * img.height());
             let angle = t.rot.to_radians();
 
@@ -21379,7 +22290,7 @@ impl App {
                     egui::vec2(-ext.x, ext.y),
                 ]
                 .into_iter()
-                .map(|v| center + rot_vec(v, angle))
+                .map(|v| center + rot_vec(italic_skew(v, style.italic), angle))
                 .collect();
                 p.add(egui::Shape::convex_polygon(
                     corners,
@@ -21421,8 +22332,8 @@ impl App {
 
             // 主體互動：以旋轉後的外接矩形當點擊/拖曳範圍
             let bb = egui::vec2(
-                half.x * angle.cos().abs() + half.y * angle.sin().abs(),
-                half.x * angle.sin().abs() + half.y * angle.cos().abs(),
+                hit.x * angle.cos().abs() + hit.y * angle.sin().abs(),
+                hit.x * angle.sin().abs() + hit.y * angle.cos().abs(),
             ) + egui::vec2(6.0, 6.0);
             let id = ui.id().with(("movie_text", k));
             let resp = ui.interact(
@@ -21449,7 +22360,7 @@ impl App {
                 continue;
             }
             // 選取框與把手
-            let ext = half + egui::vec2(8.0, 8.0);
+            let ext = hit + egui::vec2(8.0, 8.0);
             let corners: Vec<egui::Pos2> = [
                 egui::vec2(-ext.x, -ext.y),
                 egui::vec2(ext.x, -ext.y),
@@ -32824,6 +33735,37 @@ fn clipboard_image_to_temp() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 影片模組「📋 貼上圖片」：剪貼簿裡的圖片存成 PNG（保留透明，標誌去背的地方
+/// 疊在影片上才是透明的）並回傳路徑。
+///
+/// 存在設定資料夾的 pasted 底下而不是暫存資料夾：路徑會寫進 .p2v 專案檔，
+/// 暫存資料夾關程式就清掉，下次開專案圖就不見了
+fn clipboard_image_to_saved() -> Result<PathBuf, String> {
+    let img = arboard::Clipboard::new()
+        .and_then(|mut c| c.get_image())
+        .map_err(|e| format!("剪貼簿裡沒有圖片（{e}）"))?;
+    let (w, h) = (img.width as u32, img.height as u32);
+    let out = image::RgbaImage::from_raw(w, h, img.bytes.into_owned())
+        .filter(|_| w > 0 && h > 0)
+        .ok_or_else(|| "剪貼簿裡的圖片是空的".to_string())?;
+    let dir = config_dir().join("pasted");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立資料夾失敗：{e}"))?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut n = 1;
+    let path = loop {
+        let p = dir.join(format!("貼上的圖片-{secs}-{n}.png"));
+        if !p.exists() {
+            break p;
+        }
+        n += 1;
+    };
+    out.save(&path).map_err(|e| format!("儲存貼上的圖片失敗：{e}"))?;
+    Ok(path)
+}
+
 /// 清掉先前執行留下的孤兒暫存檔。閃退、強制結束或斷電時 App::drop
 /// 不會執行，該次 pid 前綴的暫存檔（預覽底圖每張約 1.5MB）沒人清、
 /// 之後的啟動都是新 pid 也永遠不會清到，會無限累積。
@@ -34020,7 +34962,9 @@ fn track_overlay(
     // 框好之後常常只是「位置差一點」，能搬能拉就不必整個重畫
     let id = egui::Id::new("track_drag_handle");
     let mut grabbed: Option<i8> = ui.ctx().memory(|m| m.data.get_temp(id));
-    if resp.drag_started() || (grabbed.is_none() && resp.dragged()) {
+    // 只認左鍵：右鍵、中鍵拖曳是放大時用來移動畫面的（之前右鍵拖也會拉出一個新框）
+    let primary = egui::PointerButton::Primary;
+    if resp.drag_started_by(primary) || (grabbed.is_none() && resp.dragged_by(primary)) {
         let origin = ui.input(|i| i.pointer.press_origin());
         grabbed = origin.map(|q| {
             let Some(r) = cur.map(to_screen) else { return -2 };
@@ -34035,7 +34979,7 @@ fn track_overlay(
         });
         ui.ctx().memory_mut(|m| m.data.insert_temp(id, grabbed.unwrap_or(-2)));
     }
-    if resp.drag_stopped() {
+    if resp.drag_stopped_by(primary) {
         ui.ctx().memory_mut(|m| m.data.remove::<i8>(id));
     }
 
@@ -34048,7 +34992,7 @@ fn track_overlay(
     let barely = ui.input(|i| {
         i.pointer.press_origin().zip(i.pointer.interact_pos()).is_some_and(|(a, b)| a.distance(b) < TRACK_DRAG_MIN_PX)
     });
-    if resp.dragged() && !barely {
+    if resp.dragged_by(primary) && !barely {
         let start = ui.input(|i| i.pointer.press_origin());
         if let (Some(a), Some(b)) = (start, resp.interact_pointer_pos()) {
             let (ux, uy) = to_rel(b);
@@ -36971,6 +37915,58 @@ fn rot_vec(v: egui::Vec2, a: f32) -> egui::Vec2 {
     egui::vec2(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
+/// 斜體的斜切比例：離文字中心往上每 1 像素，往右偏這麼多（約 11°，一般斜體字的角度）。
+/// 預覽（[`shear_galley`]）、存檔時的點陣化（`edit::draw_text`）與影片輸出的
+/// ffmpeg `shear=shx=` 用的都是這一個數字，三邊才斜得一樣
+const ITALIC_SHEAR: f32 = 0.2;
+
+/// 文字區塊內的一點（以區塊中心為原點）套上斜體後的位置；不是斜體就原樣回傳
+fn italic_skew(v: egui::Vec2, italic: bool) -> egui::Vec2 {
+    if italic {
+        egui::vec2(v.x - ITALIC_SHEAR * v.y, v.y)
+    } else {
+        v
+    }
+}
+
+/// 斜體時文字區塊的半寬高要多算斜出去的那一截（給點擊範圍與選取框用）
+fn italic_half(half: egui::Vec2, italic: bool) -> egui::Vec2 {
+    if italic {
+        egui::vec2(half.x + ITALIC_SHEAR * half.y, half.y)
+    } else {
+        half
+    }
+}
+
+/// 把排好的整塊文字以中心水平斜切，做出斜體的預覽。
+///
+/// 不用 egui 自帶的 `italics`：那是每個字各自以字框底邊斜過去，有下伸部的字
+/// （g、y、中文的長撇）會跟鄰字錯開，也和輸出時 ffmpeg 整塊斜切的樣子不同
+fn shear_galley(galley: Arc<egui::Galley>) -> Arc<egui::Galley> {
+    let mut g = (*galley).clone();
+    let cy = g.rect.center().y;
+    let k = ITALIC_SHEAR;
+    let skew = |p: egui::Pos2| egui::pos2(p.x + k * (cy - p.y), p.y);
+    let grow = |r: egui::Rect| {
+        let a = skew(r.left_top());
+        let b = skew(r.left_bottom());
+        let c = skew(r.right_top());
+        let d = skew(r.right_bottom());
+        egui::Rect::from_min_max(
+            egui::pos2(a.x.min(b.x), r.min.y),
+            egui::pos2(c.x.max(d.x), r.max.y),
+        )
+    };
+    for row in &mut g.rows {
+        for v in &mut row.visuals.mesh.vertices {
+            v.pos = skew(v.pos);
+        }
+        row.visuals.mesh_bounds = grow(row.visuals.mesh_bounds);
+    }
+    g.mesh_bounds = grow(g.mesh_bounds);
+    Arc::new(g)
+}
+
 /// 膠卷縮圖項目。`idx` 是要標在左下角的 0-based 序號，None＝不標序號
 /// （疊圖模組排在最後的「疊圖結果」不是素材之一，標個號碼只會讓人數錯張數）；
 /// multi＝在個別調色的多選集合中；has_adj＝這張照片有個別調色；
@@ -38385,11 +39381,25 @@ struct TextJob {
     rot: f32,
 }
 
-/// 一次轉換的文字資料：全域樣式 + 各段文字
+/// 輸出用的一張疊圖（照片區間為 0-based 含端點），欄位意思同 [`ImageOverlay`]
+struct ImageJob {
+    path: PathBuf,
+    s: usize,
+    e: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    rot: f32,
+    opacity: f32,
+}
+
+/// 一次轉換的疊加資料：文字的全域樣式 + 各段文字，以及疊在畫面上的圖片
 struct SubtitleJob {
     style: SubtitleStyle,
     font: Option<PathBuf>,
     entries: Vec<TextJob>,
+    /// 疊圖畫在文字底下（與預覽一致：文字永遠在最上層）
+    images: Vec<ImageJob>,
 }
 
 /// 主視訊濾鏡的基底：先旋轉＋裁切（`crop` 這一段已含結尾逗號或為空）、縮放到目標解析度內、
@@ -38559,6 +39569,16 @@ fn run_conversion(
                 "找不到背景音樂檔案「{name}」，可能已被移除或所在磁碟未連接"
             ));
         }
+    }
+    if let Some(im) = subs.images.iter().find(|im| !im.path.is_file()) {
+        let name = im
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| im.path.display().to_string());
+        return Err(format!(
+            "找不到疊在影片上的圖片「{name}」，可能已被移除或所在磁碟未連接"
+        ));
     }
 
     // 確保輸出檔的父資料夾存在：ffmpeg 不會自動建立缺少的資料夾，只會回一句
@@ -38816,9 +39836,15 @@ fn run_conversion(
     // 外框像素以 1080p 為基準隨輸出解析度縮放（與字級一致）
     let outline_scale = h as f64 / 1080.0;
 
-    // 有任何旋轉文字才需要 filter_complex（旋轉要走「透明畫布→rotate→overlay」）；
-    // 全部無旋轉時維持單純的 -vf 路徑。無旋轉文字在此直接依序串進 vf
-    let use_complex = ops.iter().any(|(en, ..)| en.rot.abs() >= 0.5);
+    // 有旋轉或斜體的文字、或有疊圖才需要 filter_complex（旋轉與斜體要走
+    // 「透明畫布→shear/rotate→overlay」，疊圖本身就是另一個輸入）；
+    // 都沒有時維持單純的 -vf 路徑。無旋轉文字在此直接依序串進 vf
+    let italic = subs.style.italic;
+    let use_complex = ops.iter().any(|(en, ..)| en.rot.abs() >= 0.5)
+        || (italic && !ops.is_empty())
+        || !subs.images.is_empty();
+    // 疊圖在 ffmpeg 的輸入編號：第 0 個是照片清單，有背景音樂時它是第 1 個
+    let first_image_input = 1 + usize::from(fx.music.is_some());
     if !use_complex {
         if let Some(font) = &subs.font {
             for (en, cap, enable, fontsize) in &ops {
@@ -38869,12 +39895,29 @@ fn run_conversion(
         // 依清單順序逐段套用：無旋轉直接在鏈上 drawtext；旋轉則畫在全幅透明畫布
         // 中央 → 以畫布中心旋轉 → overlay 到目標位置。順序與預覽一致，重疊時
         // 後加入的文字才會正確蓋在先加入的之上（不再一律讓旋轉文字浮在最上層）
-        let font = subs.font.as_ref().unwrap();
         let mut fc = format!("[0:v]{vf}[v0];");
         let mut cur = "v0".to_string();
+        let mut n = 0usize;
+        // 疊圖先畫（在文字底下），依清單順序，後加入的蓋在先加入的上面
+        for (j, im) in subs.images.iter().enumerate() {
+            let (ea, eb) = subtitle_window(&starts, im.s, im.e, out_fps);
+            fc.push_str(&image_overlay_filter(
+                im,
+                first_image_input + j,
+                (w, h),
+                (ea, eb),
+                &cur,
+                &format!("i{j}"),
+                &format!("v{}", n + 1),
+            ));
+            n += 1;
+            cur = format!("v{n}");
+        }
         for (i, (en, cap, (ea, eb), fontsize)) in ops.iter().enumerate() {
-            let next = format!("v{}", i + 1);
-            if en.rot.abs() < 0.5 {
+            let font = subs.font.as_ref().unwrap();
+            let next = format!("v{}", n + 1);
+            n += 1;
+            if en.rot.abs() < 0.5 && !italic {
                 let dt = drawtext_filter(
                     font, cap, &subs.style, *fontsize, outline_scale, en.x, en.y, Some((*ea, *eb)),
                 );
@@ -38882,9 +39925,21 @@ fn run_conversion(
             } else {
                 let dt =
                     drawtext_filter(font, cap, &subs.style, *fontsize, outline_scale, 0.5, 0.5, None);
-                let rad = (en.rot as f64).to_radians();
+                // 斜體：在畫布上以中心水平斜切（文字就在畫布中央，所以是以文字中心斜），
+                // 再旋轉。順序與預覽、存檔的「先斜再轉」相同
+                let shear = if italic {
+                    format!(",shear=shx={ITALIC_SHEAR}:fillcolor=none")
+                } else {
+                    String::new()
+                };
+                let rot = if en.rot.abs() >= 0.5 {
+                    let rad = (en.rot as f64).to_radians();
+                    format!(",rotate={rad:.6}:ow=iw:oh=ih:c=none")
+                } else {
+                    String::new()
+                };
                 fc.push_str(&format!(
-                    "color=c=black@0.0:s={w}x{h}:r={out_fps}:d={total_secs:.3},format=rgba,{dt},rotate={rad:.6}:ow=iw:oh=ih:c=none[t{i}];"
+                    "color=c=black@0.0:s={w}x{h}:r={out_fps}:d={total_secs:.3},format=rgba,{dt}{shear}{rot}[t{i}];"
                 ));
                 let ox = ((en.x - 0.5) * w as f32).round();
                 let oy = ((en.y - 0.5) * h as f32).round();
@@ -38936,6 +39991,14 @@ fn run_conversion(
         if let Some(m) = &fx.music {
             cmd.args(["-stream_loop", "-1"]);
             cmd.input(m.path.to_string_lossy());
+        }
+        // 疊圖（編號接在音樂後面，見 first_image_input）。GIF 一直重播到它的
+        // 顯示區間結束，與預覽一樣；總長由 -t 截止
+        for im in &subs.images {
+            if is_gif_path(&im.path) {
+                cmd.args(["-stream_loop", "-1"]);
+            }
+            cmd.input(im.path.to_string_lossy());
         }
         if let Some(fc) = &filter_complex {
             cmd.args(["-filter_complex", fc]).args(["-map", "[vout]"]);
@@ -39163,6 +40226,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         style: SubtitleStyle::default(),
         font: None,
         entries: Vec::new(),
+        images: Vec::new(),
     };
     let no_fx = OutputFx {
         transition: Transition::None,
@@ -39319,7 +40383,7 @@ mod tests {
             })
             .collect();
         let out = dir.join("out.mp4");
-        let subs = SubtitleJob { style: SubtitleStyle::default(), font: None, entries: Vec::new() };
+        let subs = SubtitleJob { style: SubtitleStyle::default(), font: None, entries: Vec::new(), images: Vec::new() };
         let fx = OutputFx { transition: Transition::None, ken_burns: false, fade_out: false, music: None };
         run_conversion(
             &photos,
@@ -39347,6 +40411,154 @@ mod tests {
         // 第 3、4 張（5 fps）各停兩格
         let runs: Vec<usize> = reds.chunk_by(|a, b| a.abs_diff(*b) < 10).map(|c| c.len()).collect();
         assert_eq!(runs, vec![1, 1, 2, 2, 1, 1], "{reds:?}");
+    }
+
+    /// 疊圖與斜體文字真的轉一次：PNG 只在它那幾張出現、GIF 出現時從第一格開始動、
+    /// 斜體的字上緣往右偏。要有 ffmpeg：cargo test --release overlay_and_italic_video -- --ignored
+    #[test]
+    #[ignore]
+    fn overlay_and_italic_video() {
+        let dir = std::env::temp_dir().join(format!("p2v_overlay_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (160u32, 120u32);
+        let photos: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = dir.join(format!("{i}.png"));
+                image::RgbImage::from_pixel(w, h, image::Rgb([100, 100, 100])).save(&p).unwrap();
+                p
+            })
+            .collect();
+        // 紅色的 PNG（2:1），疊在左上，第 2~3 張
+        let png = dir.join("logo.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255])).save(&png).unwrap();
+        // 紅藍交替、每格 0.2 秒的 GIF，疊在右下，第 3~6 張
+        let gif = dir.join("anim.gif");
+        let mut c = FfmpegCommand::new();
+        c.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=16x16:r=5:d=0.2,format=rgb24[a];color=c=blue:s=16x16:r=5:d=0.2,format=rgb24[b];[a][b]concat=n=2:v=1",
+        ])
+        .args(["-loop", "0"])
+        .output(gif.to_string_lossy());
+        c.spawn().unwrap().wait().unwrap();
+        assert!(gif.is_file());
+        // 預覽用的解碼：PNG 一張、寬高比 2；GIF 展開成每秒 15 格（0.4 秒＝6 格）
+        let (f, a) = decode_overlay_preview(&png).unwrap();
+        assert_eq!((f.len(), a), (1, 2.0));
+        let (f, a) = decode_overlay_preview(&gif).unwrap();
+        assert_eq!((f.len(), a, f[0].size), (6, 1.0, [16, 16]));
+        assert!(f[0].pixels[0].r() > 180 && f[5].pixels[0].b() > 180, "第一格紅、最後一格藍");
+        let img = |path: &Path, s, e, x, y| ImageJob {
+            path: path.to_path_buf(),
+            s,
+            e,
+            x,
+            y,
+            w: 0.25,
+            rot: 0.0,
+            opacity: 1.0,
+        };
+        // 斜體的「l」放在正中央（有系統字型才測）
+        let font = ["C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file());
+        let subs = SubtitleJob {
+            style: SubtitleStyle { italic: true, outline_w: 0, ..SubtitleStyle::default() },
+            font: font.clone(),
+            entries: if font.is_some() {
+                vec![TextJob { s: 0, e: 5, text: "l".into(), x: 0.5, y: 0.5, size: 700, rot: 0.0 }]
+            } else {
+                Vec::new()
+            },
+            images: vec![img(&png, 1, 2, 0.25, 0.25), img(&gif, 2, 5, 0.75, 0.75)],
+        };
+        let fx = OutputFx { transition: Transition::None, ken_burns: false, fade_out: false, music: None };
+        let out = dir.join("out.mp4");
+        run_conversion(
+            &photos,
+            &[10; 6],
+            OutputFormat::Mp4,
+            Resolution { w, h },
+            &Adjustments::default(),
+            &HashMap::new(),
+            &subs,
+            &fx,
+            &out,
+            &|_| {},
+        )
+        .unwrap();
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for ev in FfmpegCommand::new().input(out.to_string_lossy()).rawvideo().spawn().unwrap().iter().unwrap() {
+            if let FfmpegEvent::OutputFrame(f) = ev {
+                assert_eq!((f.width, f.height), (w, h));
+                frames.push(f.data);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(frames.len(), 6);
+        let px = |f: &[u8], x: u32, y: u32| {
+            let i = ((y * w + x) * 3) as usize;
+            [f[i], f[i + 1], f[i + 2]]
+        };
+        let red = |c: [u8; 3]| c[0] > 180 && c[1] < 80 && c[2] < 80;
+        let blue = |c: [u8; 3]| c[2] > 180 && c[0] < 80 && c[1] < 80;
+        // PNG：寬 40、高 20，中心 (40, 30)；只在第 2、3 張
+        let logo: Vec<bool> = frames.iter().map(|f| red(px(f, 40, 30))).collect();
+        assert_eq!(logo, [false, true, true, false, false, false]);
+        assert!(red(px(&frames[1], 22, 22)) && !red(px(&frames[1], 15, 30)), "PNG 大小不對");
+        // GIF：中心 (120, 90)；第 3 張起出現，從第一格（紅）開始，每 0.2 秒換色
+        let anim: Vec<&str> = frames
+            .iter()
+            .map(|f| {
+                let c = px(f, 120, 90);
+                if red(c) {
+                    "紅"
+                } else if blue(c) {
+                    "藍"
+                } else {
+                    "無"
+                }
+            })
+            .collect();
+        assert_eq!(anim, ["無", "無", "紅", "紅", "藍", "藍"]);
+        if font.is_some() {
+            // 斜體：「l」那一豎在上半部比下半部偏右
+            let f = &frames[0];
+            let centroid = |y0: u32, y1: u32| {
+                let (mut s, mut n) = (0u64, 0u64);
+                for y in y0..y1 {
+                    for x in 50..110 {
+                        if px(f, x, y)[0] > 200 {
+                            s += x as u64;
+                            n += 1;
+                        }
+                    }
+                }
+                assert!(n > 0, "找不到字");
+                s as f64 / n as f64
+            };
+            let (top, bottom) = (centroid(35, 50), centroid(70, 85));
+            assert!(top > bottom + 3.0, "上緣沒有往右斜：上 {top:.1}、下 {bottom:.1}");
+        }
+    }
+
+    #[test]
+    fn overlay_range_follows_removed_photo() {
+        let shift = |s: usize, e: usize, rn: usize| {
+            let (mut s, mut e) = (s, e);
+            shift_range_after_remove(&mut s, &mut e, rn).then_some((s, e))
+        };
+        assert_eq!(shift(3, 5, 1), Some((2, 4))); // 前面少一張，整段前移
+        assert_eq!(shift(3, 5, 4), Some((3, 4))); // 段內少一張，尾巴縮
+        assert_eq!(shift(3, 5, 6), Some((3, 5))); // 後面的不影響
+        assert_eq!(shift(3, 3, 3), None); // 只綁那一張，跟著刪
+        // 舊專案沒有的欄位、亂填的數值都要收得回來
+        let o: ImageOverlay = serde_json::from_str(r#"{"path":"a.png","w":99,"opacity":-1}"#).unwrap();
+        let o = o.clamped();
+        assert_eq!((o.start, o.end, o.w, o.opacity), (1, 1, OVERLAY_W_MAX, 0.05));
     }
 
     #[test]
