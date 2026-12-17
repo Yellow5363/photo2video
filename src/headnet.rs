@@ -65,6 +65,7 @@ static KINGFISHER: &[u8] = include_bytes!("../assets/kingfisher_head.bin");
 static HARRIER: &[u8] = include_bytes!("../assets/harrier_head.bin");
 static BARBET: &[u8] = include_bytes!("../assets/barbet_head.bin");
 static OSPREY: &[u8] = include_bytes!("../assets/osprey_head.bin");
+static MERGANSER: &[u8] = include_bytes!("../assets/merganser_head.bin");
 
 /// 翠鳥的權重：使用者的翠鳥圖庫（252 張）加上一批青年公園的連拍（82 張）
 pub fn kingfisher() -> &'static [f32] {
@@ -98,6 +99,14 @@ pub fn barbet() -> &'static [f32] {
 pub fn osprey() -> &'static [f32] {
     static W: OnceLock<Vec<f32>> = OnceLock::new();
     W.get_or_init(|| load(OSPREY))
+}
+
+/// 川秋沙的權重：使用者框好的兩批連拍（連拍_a12 190 張、連拍_a93 307 張，含使用者看過
+/// 說對的自動框；沒有鳥、明顯偏掉的 6 張剔除），三個種子一起投票。學一批考另一批，
+/// 一張都不框時落在頭上 154 → 294/307、118 → 188/190（原本的顏色規則）
+pub fn merganser() -> &'static [f32] {
+    static W: OnceLock<Vec<f32>> = OnceLock::new();
+    W.get_or_init(|| load(MERGANSER))
 }
 
 fn load(bytes: &[u8]) -> Vec<f32> {

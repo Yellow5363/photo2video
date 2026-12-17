@@ -4520,7 +4520,7 @@ fn run_auto_boxes(
         let last = sent.lock().unwrap().clone();
         // 會動的那幾團（動態偵測的候選）：頭只在鳥身上找
         let motion: Vec<Vec<[f32; 4]>> = cands.iter().map(|c| c.iter().map(|f| f.rect).collect()).collect();
-        refine_by_merganser(&photos, manual, &last, &motion, crop, send);
+        refine_by_merganser(&photos, manual, &last, &motion, bird.head_net().is_some(), crop, send);
     }
     send(TrackMsg::Done(found + keep.iter().filter(|k| **k).count(), n));
 }
@@ -4534,6 +4534,7 @@ fn refine_by_merganser(
     manual: &[Option<[f32; 4]>],
     latest: &[Option<Subject>],
     motion: &[Vec<[f32; 4]>],
+    net: bool,
     crop: Crop,
     send: &dyn Fn(TrackMsg),
 ) {
@@ -4629,17 +4630,37 @@ fn refine_by_merganser(
                     .filter_map(|j| heads.get(&j))
                     .any(|&(jx, jy)| (jx - x).hypot((jy - y) * aspect) <= MG_JUMP * head_w)
             };
-            match head.filter(|&(x, y, _)| joined(x, y)) {
+            // 頭是網路找的（見 BirdKind::head_net）：網路有把握的，這裡只准在旁邊微調、不搬遠也不降級。
+            // 網路認得逆光發黑的頭，這裡的顏色規則認不得；反過來規則在樹叢、翅膀上偶爾湊出假頭
+            //（連拍_a93 第 37、38、304～310 張：網路對了，規則搬走還自認有把握）
+            let net_sure = net && s.sure();
+            let near_net = |x: f32, y: f32| {
+                let r = s.rect;
+                (x - (r[0] + r[2]) / 2.0).hypot((y - (r[1] + r[3]) / 2.0) * aspect) <= MG_NET_NEAR * head_w
+            };
+                        match head.filter(|&(x, y, _)| joined(x, y)).filter(|&(x, y, _)| !net_sure || near_net(x, y)) {
                 Some((hx, hy, sc)) => {
                     let r = s.rect;
                     let (dx, dy) = (hx - (r[0] + r[2]) / 2.0, hy - (r[1] + r[3]) / 2.0);
-                    let score = if sc >= MG_SURE { s.score.max(TRACK_SURE) } else { s.score.min(0.4) };
+                    // 網路沒把握、這裡又要搬得很遠：搬，但留給使用者看。規則在樹叢裡湊出的假頭
+                    // 分數跟真頭一樣滿分、遠近也分不開（連拍_a93 第 304、307、309 張搬錯，a12 第
+                    // 166～170 張卻是搬對的），標成要檢查比錯了還說有把握好
+                    let far = net && !near_net(hx, hy);
+                    let score = if far {
+                        s.score.min(0.4)
+                    } else if sc >= MG_SURE {
+                        s.score.max(TRACK_SURE)
+                    } else if net_sure {
+                        s.score
+                    } else {
+                        s.score.min(0.4)
+                    };
                     Some((i, Some(Subject { rect: clamp_rect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]), score, ..s })))
                 }
                 // 找不到頭（或找到的接不上前後）：前面動態偵測的「有把握」只證明那一團在動，
                 // 川秋沙身體白、腳紅，框常落在肚子、腳上還自認有把握（連拍_a12 起飛那段），
                 // 一律請使用者過目
-                None => s.sure().then(|| (i, Some(Subject { score: s.score.min(0.4), ..s }))),
+                None => (s.sure() && !net).then(|| (i, Some(Subject { score: s.score.min(0.4), ..s }))),
             }
         })
         .collect();
@@ -4659,6 +4680,9 @@ const MG_JUMP: f32 = 4.0;
 /// 找到的頭分數到這裡就改成有把握（三樣都齊：綠頭、紅嘴、白脖子）。起飛時頭迎光、嘴淡，
 /// 真的頭也常只有 0.04～0.3（連拍_a12 實測）
 const MG_SURE: f32 = 0.12;
+/// 網路有把握的框，這裡找到的頭要在幾個頭寬內才搬（只算微調）。關掉這一步時連拍_a93、a12
+/// 標要檢查的從 136、61 張降到 37、30，錯放 6、3 → 2、2，但樹叢那段網路沒把握的幾張要靠這裡救
+const MG_NET_NEAR: f32 = 1.0;
 
 /// 回原圖找眼睛（魚鷹，見 [`track::eye_candidates`]），找到就把框搬過去、讓十字落在
 /// 眼睛上。眼睛在原圖上只有二、三十個像素，工作圖上看不出來，所以每張再解一次
@@ -7068,12 +7092,16 @@ impl BirdKind {
     ///
     /// 魚鷹同理：兩批互考（學一批考另一批）79 → 148/205；加入碧潭抓魚影片後，
     /// 影片前後半互考 41 → 122/253
+    ///
+    /// 川秋沙：兩批互考（連拍_a12、連拍_a93），一張都不框時 154 → 294/307、118 → 188/190，
+    /// 起飛時逆光發黑的頭也認得（顏色規則只認墨綠）
     fn head_net(self) -> Option<&'static [f32]> {
         match self {
             BirdKind::Kingfisher => Some(headnet::kingfisher()),
             BirdKind::Harrier => Some(headnet::harrier()),
             BirdKind::Barbet => Some(headnet::barbet()),
             BirdKind::Osprey => Some(headnet::osprey()),
+            BirdKind::Merganser => Some(headnet::merganser()),
             _ => None,
         }
     }
