@@ -37,6 +37,8 @@ use movie::{MovieMsg, VideoInfo};
 
 mod project;
 
+mod shot_time;
+
 mod stack;
 use stack::BlendMode;
 
@@ -2421,6 +2423,8 @@ enum LastDir {
     VideoOutput,
     /// 影片模組：疊在影片上的圖片（標誌、貼圖之類，通常不跟照片放一起）
     VideoOverlay,
+    /// 影片模組：依拍攝時間設張數時，讀拍攝時間的原始檔資料夾
+    VideoShotSource,
     /// 去煙霧模組：要處理的照片
     DehazePhotos,
     /// 去煙霧模組：「另存新檔」的存放資料夾
@@ -2462,12 +2466,13 @@ enum LastDir {
 impl LastDir {
     /// 全部的用途。加新欄位時記得補進來——測試會拿它檢查沒有兩個用途
     /// 共用同一個 config 欄位
-    const ALL: [LastDir; 21] = [
+    const ALL: [LastDir; 22] = [
         LastDir::VideoPhotos,
         LastDir::VideoProject,
         LastDir::VideoMusic,
         LastDir::VideoOutput,
         LastDir::VideoOverlay,
+        LastDir::VideoShotSource,
         LastDir::DehazePhotos,
         LastDir::DehazeOutput,
         LastDir::DehazeOverlay,
@@ -2494,6 +2499,7 @@ impl LastDir {
             LastDir::VideoMusic => "dir_video_music",
             LastDir::VideoOutput => "dir_video_output",
             LastDir::VideoOverlay => "dir_video_overlay",
+            LastDir::VideoShotSource => "dir_video_shot_source",
             LastDir::DehazePhotos => "dir_dehaze_photos",
             LastDir::DehazeOutput => "dir_dehaze_output",
             LastDir::DehazeOverlay => "dir_dehaze_overlay",
@@ -2519,7 +2525,7 @@ impl LastDir {
     fn module_mates(self) -> &'static [LastDir] {
         use LastDir::*;
         match self {
-            VideoPhotos | VideoOutput | VideoProject | VideoMusic | VideoOverlay => {
+            VideoPhotos | VideoOutput | VideoProject | VideoMusic | VideoOverlay | VideoShotSource => {
                 &[VideoPhotos, VideoOutput, VideoProject]
             }
             DehazePhotos | DehazeOutput | DehazeProject | DehazeOverlay => {
@@ -3720,6 +3726,36 @@ const OVERLAY_GIF_EDGE: u32 = 360;
 
 /// 疊圖預覽用的解碼結果：一張（靜態圖）或一串等間隔的格（GIF），以及原圖寬高比（寬÷高）
 type OverlayFrames = (Vec<egui::ColorImage>, f32);
+
+/// 「⏱ 依拍攝時間設張數」視窗的狀態（見 [`App::ui_time_fps_window`]）
+struct TimeFpsDialog {
+    /// 讀時間時的照片清單；清單變了就重讀
+    photos: Vec<PathBuf>,
+    /// 使用者指定的原始檔資料夾（None＝自動在旁邊找）
+    source: Option<PathBuf>,
+    rx: Option<Receiver<shot_time::Times>>,
+    times: Option<shot_time::Times>,
+    /// 抹平過的每張實際間隔（見 [`shot_time::intervals`]）
+    intervals: Vec<Option<f64>>,
+    /// 放慢倍數
+    slow: f32,
+}
+
+impl TimeFpsDialog {
+    /// 在背景讀拍攝時間（幾百張的檔頭，原始檔在慢的硬碟上也要好幾秒）
+    fn start_read(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let photos = self.photos.clone();
+        let source = self.source.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shot_time::read_times(&photos, source.as_deref()));
+            ctx.request_repaint();
+        });
+        self.rx = Some(rx);
+        self.times = None;
+    }
+}
 
 /// 疊圖預覽貼圖的狀態（依圖檔路徑快取在 [`App::overlay_tex`]）
 enum OverlayTex {
@@ -10376,6 +10412,8 @@ struct App {
     overlay_tex: HashMap<PathBuf, OverlayTex>,
     overlay_tx: std::sync::mpsc::Sender<(PathBuf, Result<OverlayFrames, String>)>,
     overlay_rx: Receiver<(PathBuf, Result<OverlayFrames, String>)>,
+    /// 「⏱ 依拍攝時間設張數」視窗（None＝沒開）
+    time_fps: Option<TimeFpsDialog>,
     sec_track_open: bool,
     sec_fx_open: bool,
     /// 展開「主體追蹤」之前，「調色」是不是開著的（收起追蹤時照這份還原）
@@ -10551,6 +10589,7 @@ impl App {
             overlay_tex: HashMap::new(),
             overlay_tx,
             overlay_rx,
+            time_fps: None,
             sec_track_open: true,
             sec_fx_open: false,
             adjust_open_before_track: true,
@@ -11961,9 +12000,7 @@ impl App {
         if fps.windows(2).all(|w| w[0] == w[1]) {
             return fps.len() as f64 * photo_frame_timing(fps.first().copied().unwrap_or(self.fps), self.ken_burns).0;
         }
-        // 每張停整數格（見 run_conversion 的 reps）
-        let r = mixed_out_fps(&fps) as f64;
-        fps.iter().map(|&f| (r / f.max(1) as f64).round().max(1.0) / r).sum()
+        mixed_video_secs(&fps)
     }
 
     /// 輸出列「每秒張數」旁邊：縮圖列選了一段時，只改那幾張的張數（使用者要求：同一支影片
@@ -12016,6 +12053,198 @@ impl App {
             if ui.small_button("↺").on_hover_text("全部改回跟整支一樣").clicked() {
                 self.fps_overrides.clear();
             }
+        }
+    }
+
+    /// 開「⏱ 依拍攝時間設張數」視窗，在背景讀這批照片的拍攝時間
+    fn open_time_fps(&mut self, ctx: &egui::Context) {
+        let mut d = TimeFpsDialog {
+            photos: self.photos.clone(),
+            source: None,
+            rx: None,
+            times: None,
+            intervals: Vec::new(),
+            slow: 1.0,
+        };
+        d.start_read(ctx);
+        self.time_fps = Some(d);
+    }
+
+    fn ui_time_fps_window(&mut self, ctx: &egui::Context) {
+        if self.time_fps.is_none() {
+            return;
+        }
+        if self.module != Module::Video || self.is_working() {
+            self.time_fps = None;
+            return;
+        }
+        let base: Vec<u32> = self.photo_fps_list();
+        let Some(d) = self.time_fps.as_mut() else { return };
+        // 開著視窗時照片清單變了（加、刪照片）就重讀
+        if d.photos != self.photos {
+            d.photos = self.photos.clone();
+            d.start_read(ctx);
+        }
+        if let Some(rx) = &d.rx {
+            if let Ok(t) = rx.try_recv() {
+                d.rx = None;
+                d.intervals = shot_time::intervals(&t.times);
+                d.slow = shot_time::default_slow(&d.intervals, self.fps);
+                d.times = Some(t);
+            }
+        }
+        let animated = self.ken_burns || self.transition != Transition::None;
+        let mut open = true;
+        let mut apply: Option<Vec<Option<u32>>> = None;
+        let mut pick_source = false;
+        let mut cancel = false;
+        egui::Window::new("依拍攝時間設張數")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    egui::RichText::new(
+                        "照連拍的實際間隔換算每張的張數：連拍中途降速（例如每秒 120 張降到 20 張）時，\
+                         整支影片的動作仍以同一個倍數放慢，不會在降速那一刻突然變快",
+                    )
+                    .size(11.5)
+                    .color(theme::TEXT_WEAK),
+                );
+                ui.add_space(8.0);
+                let Some(t) = &d.times else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("讀取拍攝時間中…");
+                    });
+                    return;
+                };
+                let n = t.times.len();
+                let have = t.times.iter().filter(|x| x.is_some()).count();
+                ui.label(format!("讀到 {have} / {n} 張的拍攝時間"));
+                if let (Some(dir), true) = (&t.source, t.from_source > 0) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "其中 {} 張是從「{}」依檔名讀的（這批照片本身沒有拍攝時間）",
+                            t.from_source,
+                            dir.display()
+                        ))
+                        .size(11.5)
+                        .color(theme::TEXT_WEAK),
+                    );
+                }
+                if have < n {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "有 {} 張沒有拍攝時間，維持原本的張數。輸出成 JPG 時常把拍攝資訊拿掉，\
+                             可以指定原始檔所在的資料夾（依檔名對應，RAW 也可以）",
+                            n - have
+                        ))
+                        .size(11.5)
+                        .color(theme::TRACK),
+                    );
+                }
+                if ui.button("📂 從原始檔資料夾讀…").clicked() {
+                    pick_source = true;
+                }
+                if have == 0 {
+                    return;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("放慢");
+                    ui.add(
+                        egui::DragValue::new(&mut d.slow)
+                            .range(shot_time::SLOW_MIN..=shot_time::SLOW_MAX)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .suffix(" 倍"),
+                    )
+                    .on_hover_text("1＝跟實際一樣快；5＝慢五倍。拍得越稀的那段，每張停得越久");
+                    ui.label(egui::RichText::new("（1＝跟實際一樣快）").size(11.5).color(theme::TEXT_WEAK));
+                });
+                let plan = shot_time::plan(&d.intervals, d.slow);
+                let segs = shot_time::segments(&d.intervals, &plan);
+                ui.add_space(4.0);
+                egui::Grid::new("time_fps_segs").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    const SHOW: usize = 12;
+                    for &(a, b, rate, f) in segs.iter().take(SHOW) {
+                        ui.label(if a == b { format!("第 {a} 張") } else { format!("第 {a}～{b} 張") });
+                        match (rate, f) {
+                            (Some(r), Some(f)) => {
+                                ui.label(format!("每秒 {r:.0} 張"));
+                                ui.label(egui::RichText::new(format!("→ {f} fps")).color(theme::ACCENT));
+                            }
+                            _ => {
+                                ui.label(egui::RichText::new("沒有拍攝時間").color(theme::TEXT_WEAK));
+                                ui.label(egui::RichText::new("維持原本").color(theme::TEXT_WEAK));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                    if segs.len() > SHOW {
+                        ui.label(egui::RichText::new(format!("…還有 {} 段", segs.len() - SHOW)).color(theme::TEXT_WEAK));
+                        ui.end_row();
+                    }
+                });
+                let fps: Vec<u32> = plan.iter().zip(&base).map(|(p, &b)| p.unwrap_or(b)).collect();
+                ui.add_space(4.0);
+                ui.label(format!("影片約 {:.1} 秒", mixed_video_secs(&fps)));
+                if animated && fps.windows(2).any(|w| w[0] != w[1]) {
+                    ui.label(
+                        egui::RichText::new("張數不一樣時，動態縮放與淡入淡出不套用（兩者都要每張一樣長）")
+                            .size(11.5)
+                            .color(theme::TRACK),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("套用").color(egui::Color32::WHITE)).fill(theme::ACCENT))
+                        .on_hover_text("有拍攝時間的照片改成上面的張數（之後還是可以在縮圖列選一段另外改）")
+                        .clicked()
+                    {
+                        apply = Some(plan.clone());
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if pick_source {
+            // 從目前在用的原始檔資料夾（自動找到的也算）開始；沒有就是上次選的
+            let start = self
+                .time_fps
+                .as_ref()
+                .and_then(|d| d.source.clone().or_else(|| d.times.as_ref().and_then(|t| t.source.clone())));
+            if let Some(dir) =
+                pick_folder_remembering(LastDir::VideoShotSource, "選擇原始檔所在的資料夾", start.as_deref())
+            {
+                if let Some(d) = self.time_fps.as_mut() {
+                    d.source = Some(dir);
+                    d.start_read(ctx);
+                }
+            }
+        }
+        if let Some(plan) = apply {
+            for (p, f) in self.photos.clone().iter().zip(plan) {
+                match f {
+                    Some(f) if f == self.fps => {
+                        self.fps_overrides.remove(p);
+                    }
+                    Some(f) => {
+                        self.fps_overrides.insert(p.clone(), f);
+                    }
+                    None => {}
+                }
+            }
+            self.time_fps = None;
+        } else if cancel || !open {
+            self.time_fps = None;
         }
     }
 
@@ -14643,6 +14872,13 @@ impl App {
                                 .suffix(" fps"),
                         )
                         .on_hover_text("整支影片的每秒張數。想讓其中一段慢一點或快一點：在縮圖列 Shift＋點選那一段，旁邊會多一格只改那幾張的張數");
+                        if ui
+                            .small_button("⏱")
+                            .on_hover_text("依拍攝時間設張數：照連拍的實際間隔換算每張的張數。連拍中途降速（例如每秒 120 張降到 20 張）時，整支影片仍以同一個倍數放慢")
+                            .clicked()
+                        {
+                            self.open_time_fps(ui.ctx());
+                        }
                         self.ui_fps_segments(ui);
                         ui.add_space(12.0);
                         ui.label(egui::RichText::new("格式").color(theme::TEXT_WEAK));
@@ -34248,6 +34484,7 @@ impl eframe::App for App {
         self.top_bars_bottom = ctx.available_rect().top();
         self.ui_module_body(ctx);
         self.ui_about_window(ctx);
+        self.ui_time_fps_window(ctx);
         self.ui_video_import(ctx);
         self.ui_drop_overlay(ctx);
 
@@ -39480,6 +39717,12 @@ fn mixed_out_fps(fps: &[u32]) -> u32 {
         }
     }
     l
+}
+
+/// 每張照片各自的張數時，影片總長（秒）：每張停整數格（見 run_conversion 的 reps）
+fn mixed_video_secs(fps: &[u32]) -> f64 {
+    let r = mixed_out_fps(fps) as f64;
+    fps.iter().map(|&f| (r / f.max(1) as f64).round().max(1.0) / r).sum()
 }
 
 /// 每張照片的實際顯示秒數與 Ken Burns 的每張格數。純幻燈片為 1/fps、格數 0；
