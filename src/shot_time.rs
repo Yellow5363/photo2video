@@ -312,6 +312,18 @@ pub fn default_slow(iv: &[Option<f64>], fps: u32) -> f32 {
     ((s * 2.0).round() / 2.0).clamp(SLOW_MIN, SLOW_MAX)
 }
 
+/// 使用者在套用前自己改的段：(第一張, 最後一張)（1 起算）→ 每秒張數
+pub type Edits = HashMap<(usize, usize), u32>;
+
+/// 把自己改的張數蓋到自動算的上面
+pub fn apply_edits(plan: &mut [Option<u32>], edits: &Edits) {
+    for (&(a, b), &f) in edits {
+        for p in plan.iter_mut().take(b).skip(a - 1) {
+            *p = Some(f.clamp(1, 60));
+        }
+    }
+}
+
 /// 給人看的分段：(第一張, 最後一張, 實際每秒幾張, 套用後的每秒張數)，1 起算。
 /// 套用後張數一樣的連續照片併成一段；沒有拍攝時間的那幾段實際張數是 None
 pub fn segments(iv: &[Option<f64>], plan: &[Option<u32>]) -> Vec<(usize, usize, Option<f64>, Option<u32>)> {
@@ -337,6 +349,17 @@ pub fn segments(iv: &[Option<f64>], plan: &[Option<u32>]) -> Vec<(usize, usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 套用前改其中一段：只有那一段變，頭尾兩張都算在內
+    #[test]
+    fn edits_replace_only_their_segment() {
+        let iv: Vec<Option<f64>> = [vec![Some(1.0 / 120.0); 4], vec![Some(0.05); 3], vec![None]].concat();
+        let mut p = plan(&iv, 12.0);
+        let segs = segments(&iv, &p);
+        assert_eq!((segs[1].0, segs[1].1, segs[1].3), (5, 7, Some(2)));
+        apply_edits(&mut p, &Edits::from([((5, 7), 3)]));
+        assert_eq!(p, [vec![Some(10); 4], vec![Some(3); 3], vec![None]].concat());
+    }
 
     /// 一個最小的 TIFF：IFD0 只有指向 EXIF IFD 的欄位，EXIF IFD 有原始拍攝時間與小數秒
     fn tiff(le: bool, dt: &str, sub: &str) -> Vec<u8> {

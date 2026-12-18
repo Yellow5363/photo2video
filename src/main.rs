@@ -995,6 +995,8 @@ struct ProjectFile {
     adj_overrides: Vec<(PathBuf, Adjustments)>,
     /// 個別照片的每秒張數（選一段另外設的；沒有的照片用 `fps`）
     fps_overrides: Vec<(PathBuf, u32)>,
+    /// 整支影片的速度（%）：100＝照張數播
+    speed: u32,
     sub_entries: Vec<SubtitleEntry>,
     /// 字型名稱；開檔時依名稱找回索引，找不到就用第一個字型
     sub_font: String,
@@ -1045,6 +1047,7 @@ impl Default for ProjectFile {
             adj: Adjustments::default(),
             adj_overrides: Vec::new(),
             fps_overrides: Vec::new(),
+            speed: 100,
             sub_entries: Vec::new(),
             sub_font: String::new(),
             sub_color: style.color.to_array(),
@@ -3739,6 +3742,8 @@ struct TimeFpsDialog {
     intervals: Vec<Option<f64>>,
     /// 放慢倍數
     slow: f32,
+    /// 使用者自己改過的段：(第一張, 最後一張) → 每秒張數。放慢倍數一改就重算、清掉
+    edits: shot_time::Edits,
 }
 
 impl TimeFpsDialog {
@@ -10343,6 +10348,8 @@ struct App {
     adj_overrides: HashMap<PathBuf, Adjustments>,
     /// 個別照片的每秒張數（使用者選一段縮圖另外設的）；沒有的照片用全域 `fps`
     fps_overrides: HashMap<PathBuf, u32>,
+    /// 整支影片的速度（%）：100＝照張數播。各段的張數比例不變，一起變快或變慢
+    speed: u32,
     /// 縮圖列 Ctrl/Shift+點選 的多選照片（個別調色的目標）
     multi_sel: HashSet<PathBuf>,
     /// 多選調色時滑桿顯示的工作值；改動時寫入所有選取照片的覆寫
@@ -10540,6 +10547,7 @@ impl App {
             adj: Adjustments::default(),
             adj_overrides: HashMap::new(),
             fps_overrides: HashMap::new(),
+            speed: 100,
             multi_sel: HashSet::new(),
             sel_adj: Adjustments::default(),
             crop_editing: false,
@@ -11995,12 +12003,42 @@ impl App {
     /// 預估輸出影片總長度（秒），與 run_conversion 的 total_secs 一致
     /// （兩者共用 photo_frame_timing，保證顯示的長度與成品相符）。
     fn estimated_video_secs(&self) -> f64 {
-        // 張數不一樣時輸出不套動態縮放（見 run_conversion），估算也照那樣算
+        video_secs(&self.photo_fps_list(), self.speed, self.ken_burns)
+    }
+
+    /// 底欄的「速度」：整支影片一起變快或變慢，各段張數的比例不變
+    fn ui_speed(&mut self, ui: &mut egui::Ui) {
         let fps = self.photo_fps_list();
-        if fps.windows(2).all(|w| w[0] == w[1]) {
-            return fps.len() as f64 * photo_frame_timing(fps.first().copied().unwrap_or(self.fps), self.ken_burns).0;
+        let max = max_speed(&fps);
+        // 設好速度之後又把張數調高，可能超過上限：照上限算，也照上限顯示
+        let mut v = self.speed.min(max);
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("速度").color(theme::TEXT_WEAK));
+        let mut tip = "整支影片的快慢：100% 照設定的張數播，50% 慢一半，200% 快一倍。\
+                       每段另外設的張數會一起變，快慢比例不變"
+            .to_string();
+        if max <= 100 {
+            tip.push_str("\n最快的那段已經是每秒 60 張，不能再加快");
+        } else {
+            tip.push_str(&format!("\n最高 {max}%"));
         }
-        mixed_video_secs(&fps)
+        if v != 100 {
+            tip.push_str(&format!(
+                "\n\n現在約 {}，100% 時是 {}",
+                fmt_video_len(video_secs(&fps, v, self.ken_burns)),
+                fmt_video_len(video_secs(&fps, 100, self.ken_burns))
+            ));
+        }
+        if ui
+            .add(egui::DragValue::new(&mut v).range(SPEED_MIN..=max).speed(0.5).suffix("%"))
+            .on_hover_text(tip)
+            .changed()
+        {
+            self.speed = v;
+        }
+        if v != 100 && ui.small_button("↺").on_hover_text("速度改回 100%").clicked() {
+            self.speed = 100;
+        }
     }
 
     /// 輸出列「每秒張數」旁邊：縮圖列選了一段時，只改那幾張的張數（使用者要求：同一支影片
@@ -12065,6 +12103,7 @@ impl App {
             times: None,
             intervals: Vec::new(),
             slow: 1.0,
+            edits: Default::default(),
         };
         d.start_read(ctx);
         self.time_fps = Some(d);
@@ -12090,6 +12129,7 @@ impl App {
                 d.rx = None;
                 d.intervals = shot_time::intervals(&t.times);
                 d.slow = shot_time::default_slow(&d.intervals, self.fps);
+                d.edits.clear();
                 d.times = Some(t);
             }
         }
@@ -12157,43 +12197,71 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("放慢");
-                    ui.add(
+                    let r = ui.add(
                         egui::DragValue::new(&mut d.slow)
                             .range(shot_time::SLOW_MIN..=shot_time::SLOW_MAX)
                             .speed(0.1)
                             .max_decimals(1)
                             .suffix(" 倍"),
-                    )
-                    .on_hover_text("1＝跟實際一樣快；5＝慢五倍。拍得越稀的那段，每張停得越久");
+                    );
+                    let r = r.on_hover_text("1＝跟實際一樣快；5＝慢五倍。拍得越稀的那段，每張停得越久。\n改倍數會重算下面每一段，自己改過的張數也會重來");
+                    if r.changed() {
+                        d.edits.clear();
+                    }
                     ui.label(egui::RichText::new("（1＝跟實際一樣快）").size(11.5).color(theme::TEXT_WEAK));
                 });
-                let plan = shot_time::plan(&d.intervals, d.slow);
+                let mut plan = shot_time::plan(&d.intervals, d.slow);
+                // 分段照自動算的來，自己改的不影響怎麼分（不然改成一樣的張數，兩段就併在一起改不回來）
                 let segs = shot_time::segments(&d.intervals, &plan);
                 ui.add_space(4.0);
-                egui::Grid::new("time_fps_segs").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                    const SHOW: usize = 12;
-                    for &(a, b, rate, f) in segs.iter().take(SHOW) {
-                        ui.label(if a == b { format!("第 {a} 張") } else { format!("第 {a}～{b} 張") });
-                        match (rate, f) {
-                            (Some(r), Some(f)) => {
-                                ui.label(format!("每秒 {r:.0} 張"));
-                                ui.label(egui::RichText::new(format!("→ {f} fps")).color(theme::ACCENT));
+                ui.label(
+                    egui::RichText::new("套用前可以改藍色的張數（左右拖，或點一下直接輸入）")
+                        .size(11.5)
+                        .color(theme::TEXT_WEAK),
+                );
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    egui::Grid::new("time_fps_segs").spacing([14.0, 4.0]).show(ui, |ui| {
+                        for &(a, b, rate, f) in &segs {
+                            ui.label(if a == b { format!("第 {a} 張") } else { format!("第 {a}～{b} 張") });
+                            match (rate, f) {
+                                (Some(r), Some(auto)) => {
+                                    ui.label(format!("每秒 {r:.0} 張"));
+                                    ui.horizontal(|ui| {
+                                        let mut v = d.edits.get(&(a, b)).copied().unwrap_or(auto);
+                                        ui.label(egui::RichText::new("→").color(theme::ACCENT));
+                                        ui.scope(|ui| {
+                                            ui.visuals_mut().override_text_color = Some(theme::ACCENT);
+                                            ui.add(egui::DragValue::new(&mut v).range(1..=60).speed(0.1).suffix(" fps"));
+                                        });
+                                        if v != auto
+                                            && ui
+                                                .small_button("↺")
+                                                .on_hover_text(format!("改回自動算的 {auto} fps"))
+                                                .clicked()
+                                        {
+                                            v = auto;
+                                        }
+                                        if v == auto {
+                                            d.edits.remove(&(a, b));
+                                        } else {
+                                            d.edits.insert((a, b), v);
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    ui.label(egui::RichText::new("沒有拍攝時間").color(theme::TEXT_WEAK));
+                                    ui.label(egui::RichText::new("維持原本").color(theme::TEXT_WEAK));
+                                }
                             }
-                            _ => {
-                                ui.label(egui::RichText::new("沒有拍攝時間").color(theme::TEXT_WEAK));
-                                ui.label(egui::RichText::new("維持原本").color(theme::TEXT_WEAK));
-                            }
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
-                    if segs.len() > SHOW {
-                        ui.label(egui::RichText::new(format!("…還有 {} 段", segs.len() - SHOW)).color(theme::TEXT_WEAK));
-                        ui.end_row();
-                    }
+                    });
                 });
+                shot_time::apply_edits(&mut plan, &d.edits);
                 let fps: Vec<u32> = plan.iter().zip(&base).map(|(p, &b)| p.unwrap_or(b)).collect();
                 ui.add_space(4.0);
-                ui.label(format!("影片約 {:.1} 秒", mixed_video_secs(&fps)));
+                ui.label(format!("影片約 {:.1} 秒", video_secs(&fps, 100, self.ken_burns)));
                 if animated && fps.windows(2).any(|w| w[0] != w[1]) {
                     ui.label(
                         egui::RichText::new("張數不一樣時，動態縮放與淡入淡出不套用（兩者都要每張一樣長）")
@@ -12242,6 +12310,8 @@ impl App {
                     None => {}
                 }
             }
+            // 剛算好的張數就是「放慢幾倍」，先前調過的速度歸回 100% 才不會又乘一次
+            self.speed = 100;
             self.time_fps = None;
         } else if cancel || !open {
             self.time_fps = None;
@@ -12251,6 +12321,17 @@ impl App {
     /// 某張照片的每秒張數：選一段另外設過的用那個，其餘用全域的
     fn photo_fps(&self, p: &Path) -> u32 {
         self.fps_overrides.get(p).copied().unwrap_or(self.fps)
+    }
+
+    /// 只改第 `i` 張的每秒張數；改成跟整支一樣就不另外記
+    fn set_photo_fps(&mut self, i: usize, f: u32) {
+        let Some(p) = self.photos.get(i) else { return };
+        let f = f.clamp(1, 60);
+        if f == self.fps {
+            self.fps_overrides.remove(p);
+        } else {
+            self.fps_overrides.insert(p.clone(), f);
+        }
     }
 
     /// 每張照片的每秒張數（照片順序）
@@ -12438,6 +12519,7 @@ impl App {
         self.thumbs.clear();
         self.adj_overrides.clear();
         self.fps_overrides.clear();
+        self.speed = 100;
         self.multi_sel.clear();
         // 主體框與追蹤結果都綁在照片上，照片沒了就整組作廢
         // （背景還在追的話一併中止，別為已經不存在的清單白跑）
@@ -12629,6 +12711,7 @@ impl App {
                     self.vid_import = None;
                     self.add_photos(files);
                     self.fps = fps.clamp(1, 60);
+                    self.speed = 100; // 跟原片一樣快
                     return;
                 }
                 Err(e) => {
@@ -12780,6 +12863,7 @@ impl App {
             resolution: (self.resolution.w, self.resolution.h),
             adj: self.adj,
             adj_overrides,
+            speed: self.speed,
             fps_overrides: self
                 .photos
                 .iter()
@@ -13028,6 +13112,7 @@ impl App {
             // 鍵換成照片現在的位置（見 [`restore_map`]）
             .filter_map(|(p, a)| Some((moved.get(&p)?.clone(), a.clamped())))
             .collect();
+        self.speed = pf.speed.clamp(SPEED_MIN, SPEED_MAX);
         self.fps_overrides = pf
             .fps_overrides
             .into_iter()
@@ -13538,6 +13623,7 @@ impl App {
         };
         let photos = self.photos.clone();
         let fps = self.photo_fps_list();
+        let speed = self.speed;
         let format = self.format;
         let res = self.resolved_resolution();
         let adj = self.adj;
@@ -13602,6 +13688,7 @@ impl App {
             match run_conversion(
                 &photos,
                 &fps,
+                speed,
                 format,
                 res,
                 &adj,
@@ -14880,6 +14967,7 @@ impl App {
                             self.open_time_fps(ui.ctx());
                         }
                         self.ui_fps_segments(ui);
+                        self.ui_speed(ui);
                         ui.add_space(12.0);
                         ui.label(egui::RichText::new("格式").color(theme::TEXT_WEAK));
                         egui::ComboBox::from_id_salt("format")
@@ -14936,6 +15024,9 @@ impl App {
                                 }
                                 if !self.fps_overrides.is_empty() {
                                     h.push_str("；另外設了張數的那幾段照各自的張數算");
+                                }
+                                if self.speed != 100 {
+                                    h.push_str(&format!("；速度 {}%", self.speed));
                                 }
                                 h
                             });
@@ -16854,6 +16945,7 @@ impl App {
         // 縮圖膠卷
         let mut click_idx: Option<usize> = None;
         let mut toggle_idx: Option<usize> = None; // Ctrl+點：加入/移出多選
+        let mut fps_edit: Option<(usize, u32)> = None; // 只改某一張的 fps
         let mut range_idx: Option<usize> = None; // Shift+點：從目前選取連選到這張
         let mut remove_idx: Option<usize> = None;
         let mut remove_sel = false;
@@ -16962,9 +17054,36 @@ impl App {
                                 None => thumb_badge_warn(ui, resp.rect, "⚠ 沒框到"),
                             }
                         }
-                        // 另外設了每秒張數的，右上角標出張數（一整排看得出哪一段慢、哪一段快）
-                        if let Some(f) = self.fps_overrides.get(photo) {
-                            thumb_badge_right(ui, resp.rect, &format!("{f} fps"), theme::ACCENT);
+                        // 有分段設每秒張數時，每一張都在右上角標出自己的張數（使用者要求：
+                        // 跟整支一樣的那段也要標，一整排才看得出哪一段慢、哪一段快）
+                        let fps_popup = egui::Id::new(("thumb_fps", photo));
+                        let fps_now = self.photo_fps(photo);
+                        // 正在改的那張一定要標：唯一一張不同的改回跟整支一樣時，標籤若跟著
+                        // 消失，改到一半的小窗也會不見
+                        if !self.fps_overrides.is_empty() || ui.memory(|m| m.is_popup_open(fps_popup)) {
+                            let chip = thumb_badge_right(ui, resp.rect, &format!("{fps_now} fps"), theme::ACCENT);
+                            let chip = ui.interact(chip.expand(2.0), fps_popup.with("chip"), egui::Sense::click());
+                            if !working {
+                                let chip = chip
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("點一下改這一張的 fps");
+                                if chip.clicked() || chip.secondary_clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(fps_popup));
+                                }
+                                egui::popup_above_or_below_widget(
+                                    ui,
+                                    fps_popup,
+                                    &chip,
+                                    egui::AboveOrBelow::Above,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(190.0);
+                                        if let Some(f) = photo_fps_editor(ui, i, fps_now, self.fps) {
+                                            fps_edit = Some((i, f));
+                                        }
+                                    },
+                                );
+                            }
                         }
                         if resp.clicked() {
                             let mods = ui.input(|inp| inp.modifiers);
@@ -16997,6 +17116,10 @@ impl App {
                                     }
                                     ui.separator();
                                 }
+                                if let Some(f) = photo_fps_editor(ui, i, fps_now, self.fps) {
+                                    fps_edit = Some((i, f));
+                                }
+                                ui.separator();
                                 if ui.button("移除這張照片").clicked() {
                                     remove_idx = Some(i);
                                     ui.close_menu();
@@ -17054,6 +17177,9 @@ impl App {
             }
         }
 
+        if let Some((i, f)) = fps_edit {
+            self.set_photo_fps(i, f);
+        }
         if let Some(i) = click_idx {
             // 一般點選：離開多選模式，回到單張預覽
             self.multi_sel.clear();
@@ -35793,13 +35919,33 @@ fn thumb_badge_warn(ui: &egui::Ui, rect: egui::Rect, text: &str) {
 }
 
 /// 同上，但擺在右上角（左上角給主體框的標記用）
-fn thumb_badge_right(ui: &egui::Ui, rect: egui::Rect, text: &str, fill: egui::Color32) {
+/// 回傳標籤的範圍（每秒張數的標籤點得下去）
+fn thumb_badge_right(ui: &egui::Ui, rect: egui::Rect, text: &str, fill: egui::Color32) -> egui::Rect {
     let p = ui.painter();
     let galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(10.5), egui::Color32::WHITE);
     let size = galley.size() + egui::vec2(10.0, 5.0);
     let chip = egui::Rect::from_min_size(egui::pos2(rect.max.x - 6.0 - size.x, rect.min.y + 6.0), size);
     p.rect_filled(chip, 4, fill);
     p.galley(chip.min + egui::vec2(5.0, 2.5), galley, egui::Color32::WHITE);
+    chip
+}
+
+/// 改某一張的 fps（縮圖標籤的小窗與右鍵選單共用）。有改就回傳新的值
+fn photo_fps_editor(ui: &mut egui::Ui, i: usize, now: u32, base: u32) -> Option<u32> {
+    ui.horizontal(|ui| {
+        // 右鍵選單會把按鈕的底色拿掉，數字看起來就像不能改的字；用回一般的樣子
+        *ui.visuals_mut() = ui.ctx().style().visuals.clone();
+        let mut v = now;
+        ui.label(format!("第 {} 張", i + 1));
+        let r = ui
+            .add(egui::DragValue::new(&mut v).range(1..=60).speed(0.1).suffix(" fps"))
+            .on_hover_text("只改這一張（左右拖，或點一下直接輸入）。要改一段：Shift＋點選那一段，再到底欄改");
+        if now != base && ui.small_button("↺").on_hover_text(format!("改回跟整支一樣（{base} fps）")).clicked() {
+            return Some(base);
+        }
+        r.changed().then_some(v)
+    })
+    .inner
 }
 
 fn thumb_badge_colored(ui: &egui::Ui, rect: egui::Rect, text: &str, fill: egui::Color32) {
@@ -38858,7 +39004,10 @@ fn build_concat_list(photos: &[PathBuf], duration: f64) -> String {
     build_concat_list_var(photos, &vec![duration; photos.len()])
 }
 
-/// concat 清單：每張照片各自的顯示秒數（選取的一段可以設不同的每秒張數）
+/// 照片清單每列寫的秒數＝ffmpeg 讀單張圖片的一格（1/25 秒）。實際時間由濾鏡照列數重算
+const LIST_ROW_SECS: f64 = 0.04;
+
+/// concat 清單：每列各自的顯示秒數
 fn build_concat_list_var(photos: &[PathBuf], durations: &[f64]) -> String {
     let mut list = String::new();
     for (p, duration) in photos.iter().zip(durations) {
@@ -39696,40 +39845,75 @@ fn subtitle_enable_window(s: usize, e: usize, eff_dur: f64, out_fps: u32) -> (f6
 }
 
 /// 同上，照片長短不一時用：`starts[i]`＝第 i 張開始的秒數（最後多一格＝全片長度）
-fn subtitle_window(starts: &[f64], s: usize, e: usize, out_fps: u32) -> (f64, f64) {
-    let buf = 0.5 / out_fps as f64;
+fn subtitle_window(starts: &[f64], s: usize, e: usize, out_fps: f64) -> (f64, f64) {
+    let buf = 0.5 / out_fps;
     let at = |k: usize| starts[k.min(starts.len() - 1)];
     (at(s) - buf, at(e + 1) - buf)
 }
 
-/// 每張張數不一樣時影片本身用幾格：取最小公倍數（每張都剛好是整數格，不會一格長一格短），
-/// 超過 60 就用 60（每張停的格數四捨五入，例如 7 fps 停 9 格＝實際 6.7 fps）
-fn mixed_out_fps(fps: &[u32]) -> u32 {
-    fn gcd(a: u32, b: u32) -> u32 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
-    let mut l = 1u32;
-    for &f in fps {
-        let f = f.max(1);
-        l = l / gcd(l, f) * f;
-        if l > 60 {
-            return 60;
-        }
-    }
-    l
+/// 整支影片速度（%）的範圍；上限另外受最快那段不超過每秒 60 張限制（見 [`max_speed`]）
+const SPEED_MIN: u32 = 10;
+const SPEED_MAX: u32 = 1000;
+
+/// 速度最高能調到多少 %：最快的那段到每秒 60 張為止（再快就得丟照片，各段比例會跑掉）
+fn max_speed(fps: &[u32]) -> u32 {
+    let top = fps.iter().copied().max().unwrap_or(1).clamp(1, 60);
+    (6000 / top).min(SPEED_MAX)
 }
 
-/// 每張照片各自的張數時，影片總長（秒）：每張停整數格（見 run_conversion 的 reps）
-fn mixed_video_secs(fps: &[u32]) -> f64 {
-    let r = mixed_out_fps(fps) as f64;
-    fps.iter().map(|&f| (r / f.max(1) as f64).round().max(1.0) / r).sum()
+/// 影片的格率（×100，例如 12.5 fps＝1250）與每張照片停幾格。
+/// 在 1～60 fps 裡挑「每張停的時間跟設定差最少」的格率，差不多準就用較小的：張數互相整除時
+/// 剛好是最小公倍數（10 與 4 → 20 fps），公倍數太大時也先顧到張數最多的那幾段。
+/// 速度乘在格率上，所以調快調慢時每張停的格數不變、各段的比例不會走樣
+fn video_timing(fps: &[u32], speed: u32) -> (u32, Vec<usize>) {
+    let speed = speed.clamp(SPEED_MIN, SPEED_MAX).min(max_speed(fps));
+    // 每張的張數 ×100
+    let rate = |f: u32| f.clamp(1, 60) * speed;
+    let reps = |num: u32, f: u32| ((num as f64 / rate(f) as f64).round() as usize).max(1);
+    let mut groups: std::collections::BTreeMap<u32, usize> = Default::default();
+    for &f in fps {
+        *groups.entry(f).or_default() += 1;
+    }
+    let mut cands: Vec<u32> = groups
+        .keys()
+        .flat_map(|&f| (1..).map(move |k| k * rate(f)).take_while(|&n| n <= 6000))
+        .filter(|&n| n >= 100) // 很慢時每張多停幾格，影片本身不低於 1 fps
+        .chain([6000])
+        .collect();
+    cands.sort_unstable();
+    let err = |num: u32| -> f64 {
+        groups
+            .iter()
+            .map(|(&f, &n)| n as f64 * (reps(num, f) as f64 * 100.0 / num as f64 - 100.0 / rate(f) as f64).abs())
+            .sum()
+    };
+    // 差不到全片的萬分之五就不為它拉高格率：只為了一張照片準幾毫秒，要編碼的格數會變好幾倍
+    let total: f64 = groups.iter().map(|(&f, &n)| n as f64 * 100.0 / rate(f) as f64).sum();
+    let limit = cands.iter().map(|&n| err(n)).fold(f64::MAX, f64::min) + total * 0.0005;
+    let num = cands.into_iter().find(|&n| err(n) <= limit).unwrap_or(6000);
+    (num, fps.iter().map(|&f| reps(num, f)).collect())
+}
+
+/// 影片總長（秒），與 run_conversion 的 total_secs 一致。張數不一樣時輸出不套動態縮放
+fn video_secs(fps: &[u32], speed: u32, ken_burns: bool) -> f64 {
+    if ken_burns && fps.windows(2).all(|w| w[0] == w[1]) {
+        return fps.len() as f64 * photo_frame_timing(uniform_rate(fps, speed), true).0;
+    }
+    let (num, reps) = video_timing(fps, speed);
+    reps.iter().sum::<usize>() as f64 * 100.0 / num as f64
+}
+
+/// 整支同一個張數時，乘上速度後的每秒張數
+fn uniform_rate(fps: &[u32], speed: u32) -> f64 {
+    let f = fps.first().copied().unwrap_or(DEFAULT_FPS).clamp(1, 60);
+    (f * speed.clamp(SPEED_MIN, SPEED_MAX).min(max_speed(fps))) as f64 / 100.0
 }
 
 /// 每張照片的實際顯示秒數與 Ken Burns 的每張格數。純幻燈片為 1/fps、格數 0；
 /// Ken Burns 用 zoompan 以整數格計時，須把 1/fps 對齊到 OUT_FPS 的整數格
 /// （fps 無法整除 30 時會有落差）。估算長度與實際轉檔共用此函式，兩者才一致。
-fn photo_frame_timing(fps: u32, ken_burns: bool) -> (f64, i64) {
-    let fps = fps.max(1) as f64;
+fn photo_frame_timing(fps: f64, ken_burns: bool) -> (f64, i64) {
+    let fps = if fps > 0.0 { fps } else { 1.0 };
     if ken_burns {
         let d = ((OUT_FPS as f64 / fps).round() as i64).max(1);
         (d as f64 / OUT_FPS as f64, d)
@@ -39776,6 +39960,7 @@ fn audio_filter_string(volume: i32, fade_out: bool, total_secs: f64) -> String {
 fn run_conversion(
     photos: &[PathBuf],
     fps: &[u32],
+    speed: u32,
     format: OutputFormat,
     res: Resolution,
     adj: &Adjustments,
@@ -39967,7 +40152,6 @@ fn run_conversion(
     // 張數不一致時動態縮放與淡入淡出不套用：兩者都靠「每張一樣長」的週期式子算
     //（zoompan 的 d、eq 的 mod(t, 每張秒數)），長短不一就對不上切點
     let uniform = fps.windows(2).all(|w| w[0] == w[1]);
-    let base_fps = fps.first().copied().unwrap_or(DEFAULT_FPS).max(1);
     let ken_burns = fx.ken_burns && uniform;
     let transition = if uniform { fx.transition } else { Transition::None };
     let animated = ken_burns || transition != Transition::None || avi_with_audio;
@@ -39975,19 +40159,17 @@ fn run_conversion(
     // 每張照片的顯示秒數。Ken Burns 用 zoompan 以「每張輸出 kb_frames 格」計時，
     // 需把實際秒數對齊到 30fps 的格數，字幕與轉場時間點才不會累積漂移。
     // 與工具列的預估長度共用 photo_frame_timing，兩者才會一致。
-    // concat 清單（照片、每一列的秒數）與每張實際顯示的秒數；starts[i]＝第 i 張開始的秒數。
-    // 張數不一樣時不在清單裡寫長短不一的 duration：ffmpeg 會把時長錯套到下一張（實測
-    // 慢動作那段整個往後錯一張）。改成影片每一格都列一次、每列一樣長，慢的那張多列幾次
-    let (eff_dur, kb_frames) = photo_frame_timing(base_fps, ken_burns);
-    let (list_photos, durations, eff): (Vec<PathBuf>, Vec<f64>, Vec<f64>) = if uniform {
-        (src_photos.clone(), vec![1.0 / base_fps as f64; photos.len()], vec![eff_dur; photos.len()])
+    // concat 清單的照片、清單每秒幾列（×100）與每張實際顯示的秒數；starts[i]＝第 i 張開始的秒數。
+    // 長短不一不寫在清單的 duration 裡：ffmpeg 會把時長錯套到下一張（實測慢動作那段整個
+    // 往後錯一張）。改成影片每一格都列一次，慢的那張多列幾次
+    let rate = uniform_rate(fps, speed);
+    let (eff_dur, kb_frames) = photo_frame_timing(rate, ken_burns);
+    let (list_photos, list_rate, eff): (Vec<PathBuf>, u32, Vec<f64>) = if uniform && animated {
+        (src_photos.clone(), (rate * 100.0).round() as u32, vec![eff_dur; photos.len()])
     } else {
-        let r = mixed_out_fps(fps);
-        let d = 1.0 / r as f64;
-        let reps: Vec<usize> = fps.iter().map(|&f| ((r as f64 / f.max(1) as f64).round() as usize).max(1)).collect();
-        let list: Vec<PathBuf> = src_photos.iter().zip(&reps).flat_map(|(p, &k)| std::iter::repeat_n(p.clone(), k)).collect();
-        let n = list.len();
-        (list, vec![d; n], reps.iter().map(|&k| k as f64 * d).collect())
+        let (num, reps) = video_timing(fps, speed);
+        let list = src_photos.iter().zip(&reps).flat_map(|(p, &k)| std::iter::repeat_n(p.clone(), k)).collect();
+        (list, num, reps.iter().map(|&k| k as f64 * 100.0 / num as f64).collect())
     };
     let mut starts = vec![0.0f64; photos.len() + 1];
     for i in 0..photos.len() {
@@ -39996,7 +40178,7 @@ fn run_conversion(
     let total_secs = starts[photos.len()];
 
     // 用 concat demuxer 列出每張照片與顯示時間（個別調色的照片指向暫存圖）
-    let list = build_concat_list_var(&list_photos, &durations);
+    let list = build_concat_list_var(&list_photos, &vec![LIST_ROW_SECS; list_photos.len()]);
 
     let list_path = temp_path("list.txt");
     if let Err(e) = std::fs::write(&list_path, &list) {
@@ -40024,7 +40206,13 @@ fn run_conversion(
     } else {
         adj.crop.vf_prefix()
     };
-    let mut vf = base_scale_pad_vf(w, h, &crop_pre, &adjust_mid);
+    // 時間照「第幾列」算，不用清單的時間戳：清單的時間只準到 1/25 秒，每秒超過 25 張時
+    // 開頭會重複一張、少掉一張。後面一定要接 fps：不接的話每格還帶著 1/25 秒的長度，
+    // 第一格會被多補一次，整支往後錯一格
+    let mut vf = format!(
+        "settb=100/{list_rate},setpts=N,fps={list_rate}/100,{}",
+        base_scale_pad_vf(w, h, &crop_pre, &adjust_mid)
+    );
 
     // 動態縮放（Ken Burns）：每張照片產生 kb_frames 格緩慢推近/拉遠（奇偶張交替）；
     // 沒有 Ken Burns 但有轉場時，用 fps 濾鏡升頻，讓淡入淡出有足夠格數呈現
@@ -40041,13 +40229,9 @@ fn run_conversion(
 
     // 文字：先全部依清單順序收集（不分旋轉與否）。輸出的圖層順序必須與預覽
     // 一致——預覽以清單順序繪製，故此處也依清單順序套用（見下方 use_complex）
-    let out_fps = if animated {
-        OUT_FPS
-    } else if uniform {
-        base_fps
-    } else {
-        mixed_out_fps(fps)
-    };
+    let out_rate = if animated { OUT_FPS * 100 } else { list_rate };
+    let out_fps = out_rate as f64 / 100.0;
+    let out_fps_str = if out_rate % 100 == 0 { (out_rate / 100).to_string() } else { format!("{out_rate}/100") };
     let mut caption_files: Vec<PathBuf> = Vec::new();
     // (該段文字, 字幕檔, 顯示區間, 字級像素)
     let mut ops: Vec<(&TextJob, PathBuf, (f64, f64), f64)> = Vec::new();
@@ -40182,7 +40366,7 @@ fn run_conversion(
                     String::new()
                 };
                 fc.push_str(&format!(
-                    "color=c=black@0.0:s={w}x{h}:r={out_fps}:d={total_secs:.3},format=rgba,{dt}{shear}{rot}[t{i}];"
+                    "color=c=black@0.0:s={w}x{h}:r={out_fps_str}:d={total_secs:.3},format=rgba,{dt}{shear}{rot}[t{i}];"
                 ));
                 let ox = ((en.x - 0.5) * w as f32).round();
                 let oy = ((en.y - 0.5) * h as f32).round();
@@ -40208,12 +40392,9 @@ fn run_conversion(
 
     let total_frames = if animated {
         (total_secs * OUT_FPS as f64) as f32
-    } else if uniform {
-        photos.len() as f32
     } else {
         list_photos.len() as f32
     };
-    let out_fps_str = out_fps.to_string();
     let total_secs_str = format!("{total_secs}");
     let ft = filter_threads();
 
@@ -40480,6 +40661,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     run_conversion(
         &photos,
         &vec![fps; photos.len()],
+        100,
         format,
         out_res,
         &Adjustments::default(),
@@ -40597,14 +40779,38 @@ mod tests {
     #[test]
     fn mixed_fps_timing() {
         // 影片格數取最小公倍數：每張都剛好整數格
-        assert_eq!(mixed_out_fps(&[10, 5]), 10);
-        assert_eq!(mixed_out_fps(&[10, 4]), 20);
-        assert_eq!(mixed_out_fps(&[3, 10]), 30);
-        // 太大就用 60
-        assert_eq!(mixed_out_fps(&[7, 10]), 60);
+        assert_eq!(video_timing(&[10, 5], 100), (1000, vec![1, 2]));
+        assert_eq!(video_timing(&[10, 4], 100), (2000, vec![2, 5]));
+        assert_eq!(video_timing(&[3, 10], 100), (3000, vec![10, 3]));
+        assert_eq!(video_timing(&[60; 3], 100), (6000, vec![1; 3]));
+        // 公倍數超過 60：先顧張數最多的那段（實際連拍：195 張 24 fps、一張 3、一張 20、113 張 4）
+        let mut burst = vec![24u32; 195];
+        burst.extend([3, 20]);
+        burst.extend([4; 113]);
+        let (num, reps) = video_timing(&burst, 100);
+        assert_eq!((num, reps[0], reps[195], reps[309]), (2400, 1, 8, 6));
+
+        // 速度：各段停的格數不變，只有格率跟著變
+        for speed in [10, 33, 50, 80, 125, 200, 250] {
+            let (n, r) = video_timing(&burst, speed);
+            let want = video_secs(&burst, 100, false) * 100.0 / speed as f64;
+            assert!((video_secs(&burst, speed, false) - want).abs() < want * 0.002, "{speed}%");
+            assert!((100..=6000).contains(&n), "{speed}% → {n}");
+            assert_eq!(r[309] as f64 / r[0] as f64, 6.0, "{speed}%：24 與 4 fps 的比例");
+        }
+        assert_eq!(video_timing(&burst, 80).0, 1920, "不為一張照片把格率拉到三倍");
+        // 為數不多但真的設過的張數仍要照顧到
+        let mut one = vec![10u32; 300];
+        one.push(5);
+        one.push(4);
+        assert_eq!(video_timing(&one, 100).0, 2000);
+        // 很慢也不會低於 1 fps；最快那段封頂在 60 fps
+        assert_eq!(video_timing(&[1; 2], 10), (100, vec![10; 2]));
+        assert_eq!((max_speed(&burst), max_speed(&[60]), max_speed(&[1])), (250, 100, SPEED_MAX));
+        assert_eq!(video_timing(&[60, 30], 500), (6000, vec![1, 2]));
         // 字幕區間照各張的開始秒數：前兩張 0.1 秒、後兩張 0.2 秒
         let starts = [0.0, 0.1, 0.2, 0.4, 0.6];
-        let (a, b) = subtitle_window(&starts, 2, 3, 10);
+        let (a, b) = subtitle_window(&starts, 2, 3, 10.0);
         assert!((a - 0.15).abs() < 1e-9 && (b - 0.55).abs() < 1e-9, "{a} {b}");
         // 每張各自的時長寫進 concat 清單
         let l = build_concat_list_var(&[PathBuf::from("/a/1.jpg"), PathBuf::from("/a/2.jpg")], &[0.1, 0.2]);
@@ -40631,6 +40837,7 @@ mod tests {
         run_conversion(
             &photos,
             &[10, 10, 5, 5, 10, 10],
+            100,
             OutputFormat::Mp4,
             Resolution { w: 64, h: 48 },
             &Adjustments::default(),
@@ -40654,6 +40861,77 @@ mod tests {
         // 第 3、4 張（5 fps）各停兩格
         let runs: Vec<usize> = reds.chunk_by(|a, b| a.abs_diff(*b) < 10).map(|c| c.len()).collect();
         assert_eq!(runs, vec![1, 1, 2, 2, 1, 1], "{reds:?}");
+    }
+
+    /// 速度真的轉出來：每張都在、順序對、停的格數對、長度跟預估一樣，高格率（超過 25 fps）
+    /// 開頭也不掉張。要有 ffmpeg：cargo test --release speed_video -- --ignored
+    #[test]
+    #[ignore]
+    fn speed_video() {
+        let dir = std::env::temp_dir().join(format!("p2v_speed_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = 12usize;
+        let level = |i: usize| (20 + i * 67 % 200) as i32;
+        let photos: Vec<PathBuf> = (0..n)
+            .map(|i| {
+                let p = dir.join(format!("{i:02}.png"));
+                image::RgbImage::from_pixel(64, 48, image::Rgb([level(i) as u8; 3])).save(&p).unwrap();
+                p
+            })
+            .collect();
+        let subs = SubtitleJob { style: SubtitleStyle::default(), font: None, entries: Vec::new(), images: Vec::new() };
+        let mixed: Vec<u32> = (0..n).map(|i| if i < 6 { 24 } else { 4 }).collect();
+        let cases: [(&str, Vec<u32>, u32, bool); 8] = [
+            ("60", vec![60; n], 100, false),
+            ("10@125", vec![10; n], 125, false),
+            ("10@50", vec![10; n], 50, false),
+            ("mix@100", mixed.clone(), 100, false),
+            ("mix@230", mixed.clone(), 230, false),
+            ("mix@10", mixed, 10, false),
+            ("kb 10@50", vec![10; n], 50, true),
+            ("1@30", vec![1; n], 30, false),
+        ];
+        for (name, fps, speed, kb) in cases {
+            for format in [OutputFormat::Mp4, OutputFormat::Avi] {
+                let out = dir.join(format!("out.{}", format.ext()));
+                let fx = OutputFx { transition: Transition::None, ken_burns: kb, fade_out: false, music: None };
+                run_conversion(
+                    &photos,
+                    &fps,
+                    speed,
+                    format,
+                    Resolution { w: 64, h: 48 },
+                    &Adjustments::default(),
+                    &HashMap::new(),
+                    &subs,
+                    &fx,
+                    &out,
+                    &|_| {},
+                )
+                .unwrap();
+                let mut lum: Vec<i32> = Vec::new();
+                let mut cmd = FfmpegCommand::new();
+                cmd.input(out.to_string_lossy()).args(["-fps_mode", "passthrough"]).rawvideo();
+                for ev in cmd.spawn().unwrap().iter().unwrap() {
+                    if let FfmpegEvent::OutputFrame(f) = ev {
+                        lum.push((f.data.iter().map(|&b| b as u64).sum::<u64>() / f.data.len() as u64) as i32);
+                    }
+                }
+                let (rate, reps) = if kb {
+                    let d = photo_frame_timing(uniform_rate(&fps, speed), true).1 as usize;
+                    (3000, vec![d; n])
+                } else {
+                    video_timing(&fps, speed)
+                };
+                let want: Vec<i32> = reps.iter().enumerate().flat_map(|(i, &k)| std::iter::repeat_n(level(i), k)).collect();
+                assert_eq!(lum.len(), want.len(), "{name} {}：格數", format.ext());
+                let bad = lum.iter().zip(&want).position(|(a, b)| a.abs_diff(*b) > 8);
+                assert_eq!(bad, None, "{name} {}：{lum:?}", format.ext());
+                let secs = want.len() as f64 * 100.0 / rate as f64;
+                assert!((secs - video_secs(&fps, speed, kb)).abs() < 1e-6, "{name}：預估長度");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 疊圖與斜體文字真的轉一次：PNG 只在它那幾張出現、GIF 出現時從第一格開始動、
@@ -40723,6 +41001,7 @@ mod tests {
         run_conversion(
             &photos,
             &[10; 6],
+            100,
             OutputFormat::Mp4,
             Resolution { w, h },
             &Adjustments::default(),
@@ -42782,20 +43061,20 @@ mod tests {
     #[test]
     fn photo_frame_timing_slideshow_and_kenburns() {
         // 純幻燈片：每張 1/fps 秒、格數 0
-        assert_eq!(photo_frame_timing(2, false), (0.5, 0));
-        assert_eq!(photo_frame_timing(10, false), (0.1, 0));
+        assert_eq!(photo_frame_timing(2.0, false), (0.5, 0));
+        assert_eq!(photo_frame_timing(10.0, false), (0.1, 0));
         // Ken Burns：把 1/fps 對齊到 30fps 的整數格
-        assert_eq!(photo_frame_timing(2, true), (15.0 / 30.0, 15)); // 30/2=15
-        assert_eq!(photo_frame_timing(3, true), (10.0 / 30.0, 10)); // 30/3=10
-        assert_eq!(photo_frame_timing(7, true), (4.0 / 30.0, 4)); // 30/7=4.28→4
-        assert_eq!(photo_frame_timing(60, true), (1.0 / 30.0, 1)); // 30/60=0.5→夾到 1
+        assert_eq!(photo_frame_timing(2.0, true), (15.0 / 30.0, 15)); // 30/2=15
+        assert_eq!(photo_frame_timing(3.0, true), (10.0 / 30.0, 10)); // 30/3=10
+        assert_eq!(photo_frame_timing(7.0, true), (4.0 / 30.0, 4)); // 30/7=4.28→4
+        assert_eq!(photo_frame_timing(60.0, true), (1.0 / 30.0, 1)); // 30/60=0.5→夾到 1
         // 格數恆 ≥1（Ken Burns 每張至少 1 格，否則 zoompan d=0 無效）
         for fps in 1..=60 {
-            let (_, kb) = photo_frame_timing(fps, true);
+            let (_, kb) = photo_frame_timing(fps as f64, true);
             assert!(kb >= 1, "fps={fps}：Ken Burns 格數應 ≥1");
         }
         // fps=0 也不 panic（除以零）：夾到 1
-        assert_eq!(photo_frame_timing(0, false), (1.0, 0));
+        assert_eq!(photo_frame_timing(0.0, false), (1.0, 0));
     }
 
     #[test]
