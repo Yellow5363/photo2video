@@ -12077,16 +12077,21 @@ impl App {
             }
         } else if !self.fps_overrides.is_empty() {
             ui.add_space(6.0);
-            let segs = self.fps_segments();
+            let segs = fps_segments(&self.photo_fps_list());
+            const SHOW: usize = 30;
             let mut tip = segs
                 .iter()
+                .take(SHOW)
                 .map(|(a, b, f)| if a == b { format!("第 {a} 張：{f} fps") } else { format!("第 {a}～{b} 張：{f} fps") })
                 .collect::<Vec<_>>()
                 .join("\n");
+            if segs.len() > SHOW {
+                tip.push_str(&format!("\n…還有 {} 段", segs.len() - SHOW));
+            }
             if animated {
                 tip = format!("{tip}\n\n{note}");
             }
-            let text = if animated { format!("⚠ 另有 {} 段不同張數", segs.len()) } else { format!("另有 {} 段不同張數", segs.len()) };
+            let text = format!("{}共 {} 段不同 fps", if animated { "⚠ " } else { "" }, segs.len());
             ui.label(egui::RichText::new(text).color(theme::ACCENT)).on_hover_text(tip);
             if ui.small_button("↺").on_hover_text("全部改回跟整支一樣").clicked() {
                 self.fps_overrides.clear();
@@ -12337,19 +12342,6 @@ impl App {
     /// 每張照片的每秒張數（照片順序）
     fn photo_fps_list(&self) -> Vec<u32> {
         self.photos.iter().map(|p| self.photo_fps(p)).collect()
-    }
-
-    /// 另外設了張數的那幾段：(第一張, 最後一張, 張數)，1 起算、連續同張數的併成一段
-    fn fps_segments(&self) -> Vec<(usize, usize, u32)> {
-        let mut v: Vec<(usize, usize, u32)> = Vec::new();
-        for (i, p) in self.photos.iter().enumerate() {
-            let Some(&f) = self.fps_overrides.get(p) else { continue };
-            match v.last_mut() {
-                Some(last) if last.1 == i && last.2 == f => last.1 = i + 1,
-                _ => v.push((i + 1, i + 1, f)),
-            }
-        }
-        v
     }
 
     fn add_photos(&mut self, mut files: Vec<PathBuf>) {
@@ -39851,6 +39843,18 @@ fn subtitle_window(starts: &[f64], s: usize, e: usize, out_fps: f64) -> (f64, f6
     (at(s) - buf, at(e + 1) - buf)
 }
 
+/// 整支影片依 fps 分成的每一段：(第一張, 最後一張, fps)，1 起算、連續同 fps 的併成一段。
+/// 跟整支一樣的那段也算在內（使用者要求：影片分四段就要看到四段）
+fn fps_segments(fps: &[u32]) -> Vec<(usize, usize, u32)> {
+    let mut v = Vec::new();
+    let mut from = 1;
+    for run in fps.chunk_by(|a, b| a == b) {
+        v.push((from, from + run.len() - 1, run[0]));
+        from += run.len();
+    }
+    v
+}
+
 /// 整支影片速度（%）的範圍；上限另外受最快那段不超過每秒 60 張限制（見 [`max_speed`]）
 const SPEED_MIN: u32 = 10;
 const SPEED_MAX: u32 = 1000;
@@ -40775,6 +40779,15 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 使用者那支影片：四段都要列出來，開頭跟整支一樣的 10 fps 也算一段
+    #[test]
+    fn fps_segments_cover_the_whole_video() {
+        let fps = [vec![10; 195], vec![6; 2], vec![7; 19], vec![8; 94]].concat();
+        assert_eq!(fps_segments(&fps), [(1, 195, 10), (196, 197, 6), (198, 216, 7), (217, 310, 8)]);
+        assert_eq!(fps_segments(&[10; 3]), [(1, 3, 10)]);
+        assert!(fps_segments(&[]).is_empty());
+    }
 
     #[test]
     fn mixed_fps_timing() {
