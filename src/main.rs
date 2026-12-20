@@ -39505,31 +39505,164 @@ fn render_preview(photo: &Path, adj: &Adjustments, res: Resolution) -> PreviewRe
     }
 }
 
-/// 把單張照片套用調色後輸出成暫存 PNG（已縮放至目標解析度內），
-/// 供個別照片調色的輸出流程使用；主管線對這些暫存圖不再調色
-fn pre_adjust_photo(
-    photo: &Path,
-    adj: &Adjustments,
-    res: Resolution,
-    out: &Path,
-) -> Result<(), String> {
-    // 旋轉與裁切要在縮放之前：先轉正、切掉不要的，剩下那塊才放大到目標解析度內
-    let crop_pre = adj.crop.vf_prefix();
-    let scale = format!(
-        "{crop_pre}scale={}:{}:force_original_aspect_ratio=decrease",
-        res.w, res.h
+/// 把單張照片做成一格完整的畫面（裁切、縮放、調色、補黑邊，與主流程同一串濾鏡）存成暫存
+/// PNG。每張出來都是同樣大小、同樣像素格式；主流程對這些暫存圖不再裁切與調色
+fn bake_photo(photo: &Path, adj: &Adjustments, res: Resolution, out: &Path) -> Result<(), String> {
+    let adjust = adj.filter_chain(1.0).map(|c| format!("{c},")).unwrap_or_default();
+    let vf = format!(
+        "{},setsar=1,format=rgb24",
+        base_scale_pad_vf(res.w, res.h, &adj.crop.vf_prefix(), &adjust)
     );
-    let vf = match adj.filter_chain(1.0) {
-        Some(c) => format!("{scale},{c}"),
-        None => scale,
-    };
     let mut cmd = FfmpegCommand::new();
     cmd.arg("-y")
         .input(photo.to_string_lossy())
         .args(["-vf", &vf])
         .args(["-frames:v", "1"])
         .output(out.to_string_lossy());
-    run_still_ffmpeg(cmd, photo, out, "調色")
+    run_still_ffmpeg(cmd, photo, out, "處理")
+}
+
+/// 整批照片各做成一格畫面（見 [`bake_photo`]），第 i 張存到 `outs[i]`。幾張同時做，
+/// 理由同 [`run_jpg_export`]。失敗或取消時暫存圖由呼叫端清
+fn bake_photos(
+    photos: &[PathBuf],
+    adj: &Adjustments,
+    adj_overrides: &HashMap<PathBuf, Adjustments>,
+    res: Resolution,
+    outs: &[PathBuf],
+    what: &str,
+    send: &(dyn Fn(WorkerMsg) + Sync),
+) -> Result<(), String> {
+    let total = photos.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6);
+    send(WorkerMsg::Status(format!("{what}…（0/{total}）")));
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(total) {
+            sc.spawn(|| loop {
+                // 主編碼還沒開始（CONVERT_FFMPEG_PID 為 0，取消無法 kill），靠旗標提早中止
+                if CONVERT_CANCEL.load(Ordering::Relaxed) || failed.lock().unwrap().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= total {
+                    break;
+                }
+                let eff = adj_overrides.get(&photos[i]).copied().unwrap_or(*adj);
+                match bake_photo(&photos[i], &eff, res, &outs[i]) {
+                    Ok(()) => {
+                        let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        send(WorkerMsg::Status(format!("{what}…（{k}/{total}）")));
+                    }
+                    Err(e) => {
+                        failed.lock().unwrap().get_or_insert(e);
+                    }
+                }
+            });
+        }
+    });
+    if CONVERT_CANCEL.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
+    failed.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+/// 照片解碼出來的畫面長什麼樣（格式、寬高、色彩取樣、方向），只讀檔頭。兩張的結果相同，
+/// ffmpeg 才能接著讀而不必重建濾鏡。看的是實際內容而非副檔名：使用者常把 png 改名成 .jpg。
+/// 只認 JPEG 與 PNG，其他格式與讀不懂的回 None
+fn photo_stream_key(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if head.starts_with(&[0xFF, 0xD8]) {
+        f.seek(SeekFrom::Start(2)).ok()?;
+        let (mut orientation, mut adobe) = (1u8, 0xFFu8);
+        loop {
+            let mut m = [0u8; 1];
+            f.read_exact(&mut m).ok()?;
+            if m[0] != 0xFF {
+                return None;
+            }
+            // 標記前面可以有好幾個填充用的 FF
+            while m[0] == 0xFF {
+                f.read_exact(&mut m).ok()?;
+            }
+            match m[0] {
+                // 沒有長度的標記
+                0x01 | 0xD0..=0xD8 => continue,
+                // 影像資料開始了還沒看到尺寸：檔案是壞的
+                0xD9 | 0xDA => return None,
+                _ => {}
+            }
+            let mut len = [0u8; 2];
+            f.read_exact(&mut len).ok()?;
+            let body = (u16::from_be_bytes(len) as usize).checked_sub(2)?;
+            let sof = matches!(m[0], 0xC0..=0xCF) && !matches!(m[0], 0xC4 | 0xC8 | 0xCC);
+            if !sof && !matches!(m[0], 0xE1 | 0xEE) {
+                f.seek_relative(body as i64).ok()?;
+                continue;
+            }
+            // 前 4 個位元組留給標記與長度，EXIF 的位置才跟 jpeg_exif_segment 那段一樣
+            let mut seg = vec![0u8; 4 + body];
+            f.read_exact(&mut seg[4..]).ok()?;
+            let data = &seg[4..];
+            if sof {
+                // 位元深度、高、寬、每個色版的取樣倍率
+                return Some([&[1, orientation, adobe], data].concat());
+            } else if m[0] == 0xE1 && data.starts_with(b"Exif\0\0") {
+                if let Some((at, le)) = exif_orientation_at(&seg) {
+                    orientation = seg[if le { at } else { at + 1 }];
+                }
+            } else if m[0] == 0xEE && data.starts_with(b"Adobe") {
+                // 色彩轉換方式（RGB／YCbCr／CMYK）
+                adobe = data.get(11).copied().unwrap_or(0xFF);
+            }
+        }
+    }
+    if head != *b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut key = vec![0u8];
+    loop {
+        let mut h = [0u8; 8];
+        f.read_exact(&mut h).ok()?;
+        let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+        let name = &h[4..8];
+        match name {
+            b"IDAT" => return Some(key),
+            // 寬、高、位元深度、色彩類型；透明色、動畫、色彩範圍也會改變解出來的格式
+            b"IHDR" | b"tRNS" | b"acTL" | b"cICP" | b"eXIf" if len <= 1 << 20 => {
+                let mut data = vec![0u8; len as usize];
+                f.read_exact(&mut data).ok()?;
+                key.extend_from_slice(name);
+                match name {
+                    b"IHDR" | b"cICP" => key.extend(data),
+                    b"eXIf" => {
+                        let seg = [&[0u8; 10][..], &data].concat();
+                        if let Some((at, le)) = exif_orientation_at(&seg) {
+                            key.push(seg[if le { at } else { at + 1 }]);
+                        }
+                    }
+                    _ => {}
+                }
+                f.seek_relative(4).ok()?;
+            }
+            _ => f.seek_relative(len as i64 + 4).ok()?,
+        }
+    }
+}
+
+/// 整批照片能不能直接交給 ffmpeg 接著讀（見 [`photo_stream_key`]）。只有一張時永遠可以
+fn photos_are_uniform(photos: &[PathBuf]) -> bool {
+    let Some((first, rest)) = photos.split_first() else { return true };
+    if rest.is_empty() {
+        return true;
+    }
+    let key = photo_stream_key(first);
+    key.is_some() && rest.iter().all(|p| photo_stream_key(p) == key)
 }
 
 /// 跑一個「一張照片進、一個檔案出」的 ffmpeg，失敗時把 ffmpeg 的錯誤訊息帶回來。
@@ -39670,34 +39803,31 @@ fn jpeg_exif_segment(b: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// EXIF 區段（[`jpeg_exif_segment`] 拿到的整段）第一個 IFD 裡的方向（0x0112）改成 1
-fn exif_reset_orientation(seg: &mut [u8]) {
+/// EXIF 區段（[`jpeg_exif_segment`] 拿到的整段）第一個 IFD 裡方向（0x0112）的值放在哪、
+/// 是不是 little endian；沒有這一項就 None
+fn exif_orientation_at(seg: &[u8]) -> Option<(usize, bool)> {
     // FF E1、長度兩個位元組、"Exif\0\0" 之後才是 TIFF 檔頭
     const TIFF: usize = 10;
-    let le = match seg.get(TIFF..TIFF + 2) {
-        Some(b"II") => true,
-        Some(b"MM") => false,
-        _ => return,
+    let le = match seg.get(TIFF..TIFF + 2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
     };
-    let rd16 = |s: &[u8], o: usize| s.get(o..o + 2).map(|x| if le { u16::from_le_bytes([x[0], x[1]]) } else { u16::from_be_bytes([x[0], x[1]]) });
-    let rd32 = |s: &[u8], o: usize| {
-        s.get(o..o + 4).map(|x| {
-            let a = [x[0], x[1], x[2], x[3]];
-            if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
-        })
-    };
-    let Some(ifd) = rd32(seg, TIFF + 4) else { return };
-    let base = TIFF + ifd as usize;
-    let Some(n) = rd16(seg, base) else { return };
-    for k in 0..n as usize {
-        let e = base + 2 + 12 * k;
-        if rd16(seg, e) == Some(0x0112) {
-            let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
-            if let Some(d) = seg.get_mut(e + 8..e + 10) {
-                d.copy_from_slice(&one);
-            }
-            return;
-        }
+    let rd16 = |o: usize| seg.get(o..o + 2).map(|x| if le { u16::from_le_bytes([x[0], x[1]]) } else { u16::from_be_bytes([x[0], x[1]]) });
+    let x = seg.get(TIFF + 4..TIFF + 8)?;
+    let ifd = [x[0], x[1], x[2], x[3]];
+    let base = TIFF + if le { u32::from_le_bytes(ifd) } else { u32::from_be_bytes(ifd) } as usize;
+    (0..rd16(base)? as usize)
+        .map(|k| base + 2 + 12 * k)
+        .find(|&e| rd16(e) == Some(0x0112))
+        .filter(|&e| e + 10 <= seg.len())
+        .map(|e| (e + 8, le))
+}
+
+/// EXIF 區段裡的方向改成 1（正常）
+fn exif_reset_orientation(seg: &mut [u8]) {
+    if let Some((at, le)) = exif_orientation_at(seg) {
+        seg[at..at + 2].copy_from_slice(&if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() });
     }
 }
 
@@ -39995,7 +40125,7 @@ fn run_conversion(
     subs: &SubtitleJob,
     fx: &OutputFx,
     output: &Path,
-    send: &dyn Fn(WorkerMsg),
+    send: &(dyn Fn(WorkerMsg) + Sync),
 ) -> Result<(), String> {
     if photos.is_empty() {
         return Err("沒有照片可轉換".into());
@@ -40053,120 +40183,28 @@ fn run_conversion(
         ));
     })?;
 
-    // 個別照片調色：任一張的生效調色與全域不同時，先把「生效調色非中性」的照片
-    // 各自套用調色輸出成暫存圖（已縮放至目標解析度內），主管線的濾鏡鏈就不再帶
-    // 全域調色，避免對已調色的照片疊套兩次
+    // 主流程讀的照片必須每一張都同樣大小、同樣格式。中途一變 ffmpeg 就重建整串濾鏡，
+    // 計格從 0 重來（setpts=N、fps、zoompan 都靠它），後面的照片時間疊在前面的上，
+    // 被靜默丟掉；格式不同（jpg 混 png）則是 demuxer 照第一張的編碼讀，其餘一樣丟掉。
+    // 所以只要有一張不一樣，就把全部先各做成一格完整的畫面。有照片個別調色或裁切時
+    // 也走這條，調色與裁切一起烙進去。全部相同（最常見）則跳過，直接讀原檔
     let has_per_photo = photos
         .iter()
         .any(|p| adj_overrides.get(p).is_some_and(|o| o != adj));
+    let baked = has_per_photo || !photos_are_uniform(photos);
     let mut adj_temp: Vec<PathBuf> = Vec::new();
     let mut src_photos: Vec<PathBuf> = photos.to_vec();
-    if has_per_photo {
-        let need: Vec<usize> = (0..photos.len())
-            .filter(|&i| {
-                !adj_overrides
-                    .get(&photos[i])
-                    .copied()
-                    .unwrap_or(*adj)
-                    .is_neutral()
-            })
-            .collect();
-        for (k, &i) in need.iter().enumerate() {
-            // 主編碼還沒開始（CONVERT_FFMPEG_PID 為 0，取消無法 kill），
-            // 在這裡檢查取消旗標，讓套用調色階段的取消也能提早中止
-            if CONVERT_CANCEL.load(Ordering::Relaxed) {
-                for f in &adj_temp {
-                    let _ = std::fs::remove_file(f);
-                }
-                return Err("已取消".into());
+    if baked {
+        adj_temp = (0..photos.len()).map(|i| temp_path(&format!("frame_{i}.png"))).collect();
+        let what = if has_per_photo { "套用照片調色" } else { "統一照片尺寸與格式" };
+        if let Err(e) = bake_photos(photos, adj, adj_overrides, res, &adj_temp, what, send) {
+            // ffmpeg 失敗常已寫出半成品，連同做好的一起清
+            for f in &adj_temp {
+                let _ = std::fs::remove_file(f);
             }
-            send(WorkerMsg::Status(format!(
-                "套用照片調色…（{}/{}）",
-                k + 1,
-                need.len()
-            )));
-            let eff = adj_overrides.get(&photos[i]).copied().unwrap_or(*adj);
-            let out = temp_path(&format!("adj_{i}.png"));
-            if let Err(e) = pre_adjust_photo(&photos[i], &eff, res, &out) {
-                // 失敗這張的暫存圖尚未進 adj_temp，得單獨清掉——ffmpeg 失敗
-                // 常已寫出半成品 PNG，不清會殘留到關程式時才由暫存清理處理
-                let _ = std::fs::remove_file(&out);
-                for f in &adj_temp {
-                    let _ = std::fs::remove_file(f);
-                }
-                return Err(e);
-            }
-            src_photos[i] = out.clone();
-            adj_temp.push(out);
+            return Err(e);
         }
-    }
-
-    // concat demuxer 需要清單內所有照片是同一種「編碼」：不同解析度沒問題，但
-    // 不同「格式」（如 jpg 與 png 混放）會讓 demuxer 依第一張的編碼建立串流，
-    // 之後編碼不符的照片被靜默丟格，成品悄悄少掉照片。個別調色也會把部分照片
-    // 轉成暫存 PNG，與未調色的原始 jpg 混用同樣中招。偵測到混用時，把非 PNG 的
-    // 照片先轉成暫存 PNG（用中性調色＝僅縮放輸出 PNG），讓整份清單編碼一致。
-    // 全部同格式（最常見）則跳過、維持原本速度。
-    //
-    // 判斷依「檔頭魔術位元組」＝實際內容，而非副檔名：使用者常把 png 改名成
-    // .jpg，只看副檔名會誤判成同格式而不正規化，但 demuxer 看的是實際內容、
-    // 照樣丟格。0=PNG（含個別調色/正規化暫存圖），其餘為各種需要轉換的格式。
-    let codec_family = |p: &Path| -> u8 {
-        use std::io::Read;
-        let mut buf = [0u8; 12];
-        let n = std::fs::File::open(p)
-            .and_then(|mut f| f.read(&mut buf))
-            .unwrap_or(0);
-        let b = &buf[..n];
-        if b.starts_with(&[0x89, b'P', b'N', b'G']) {
-            0 // PNG
-        } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            1 // JPEG
-        } else if b.starts_with(b"BM") {
-            2 // BMP
-        } else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-            3 // WebP
-        } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
-            4 // TIFF
-        } else {
-            5 // 不認得的內容：當獨立一類，混到時一併嘗試正規化
-        }
-    };
-    // 一次算好每張的實際格式，混用判斷與逐張跳過共用，避免重讀檔頭
-    let families: Vec<u8> = src_photos.iter().map(|p| codec_family(p)).collect();
-    let mixed_codecs = families.iter().collect::<HashSet<_>>().len() > 1;
-    if mixed_codecs {
-        // 只轉非 PNG 的（原檔或個別調色暫存圖已是 PNG 就不動）
-        let need_norm: Vec<usize> = (0..src_photos.len())
-            .filter(|&i| families[i] != 0)
-            .collect();
-        let norm_total = need_norm.len();
-        for (k, i) in need_norm.into_iter().enumerate() {
-            // 大量照片時逐張回報進度，避免只顯示一個靜止的「統一照片格式…」
-            // 讓使用者以為卡住（與上方個別調色迴圈一致）
-            send(WorkerMsg::Status(format!(
-                "統一照片格式…（{}/{}）",
-                k + 1,
-                norm_total
-            )));
-            if CONVERT_CANCEL.load(Ordering::Relaxed) {
-                for f in &adj_temp {
-                    let _ = std::fs::remove_file(f);
-                }
-                return Err("已取消".into());
-            }
-            let src = src_photos[i].clone();
-            let out = temp_path(&format!("norm_{i}.png"));
-            if let Err(e) = pre_adjust_photo(&src, &Adjustments::default(), res, &out) {
-                let _ = std::fs::remove_file(&out);
-                for f in &adj_temp {
-                    let _ = std::fs::remove_file(f);
-                }
-                return Err(e);
-            }
-            src_photos[i] = out.clone();
-            adj_temp.push(out);
-        }
+        src_photos = adj_temp.clone();
     }
 
     send(WorkerMsg::Status("建立照片清單…".into()));
@@ -40219,16 +40257,16 @@ fn run_conversion(
     let (w, h) = (res.w, res.h);
     // 先縮放到目標解析度再調色（大照片可省下數倍運算），最後補邊，
     // 黑邊仍不受亮度、曝光等調整影響。輸出即目標解析度，清晰度半徑用原始 13px
-    let adjust_mid = if has_per_photo {
-        // 個別調色模式：每張照片的調色已烙進暫存圖，主鏈不再調色
+    let adjust_mid = if baked {
+        // 調色已烙進暫存圖，主鏈不再調色
         String::new()
     } else {
         adj.filter_chain(1.0)
             .map(|c| format!("{c},"))
             .unwrap_or_default()
     };
-    // 個別調色模式下旋轉與裁切也已經烙進暫存圖（pre_adjust_photo 會做），主鏈不再處理
-    let crop_pre = if has_per_photo {
+    // 旋轉與裁切也一樣（bake_photo 會做）
+    let crop_pre = if baked {
         String::new()
     } else {
         adj.crop.vf_prefix()
@@ -40661,13 +40699,12 @@ fn run_cli(args: &[String]) -> Result<(), String> {
 
     // 只在整數百分比變動時印進度：ffmpeg 每個影格都回報，相鄰影格四捨五入
     // 後常是同一個百分比，不去重會刷出大量重複的「進度 50%」
-    let last_pct = std::cell::Cell::new(-1i32);
+    let last_pct = std::sync::atomic::AtomicI32::new(-1);
     let send = |msg: WorkerMsg| match msg {
         WorkerMsg::Status(s) => println!("{s}"),
         WorkerMsg::Progress(p) => {
             let pct = (p * 100.0).round() as i32;
-            if pct != last_pct.get() {
-                last_pct.set(pct);
+            if last_pct.swap(pct, Ordering::Relaxed) != pct {
                 println!("進度 {pct}%");
             }
         }
@@ -40968,6 +41005,142 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只有畫面格式完全一樣的照片才直接交給 ffmpeg 接著讀
+    #[test]
+    fn photos_are_uniform_looks_at_the_content() {
+        let dir = std::env::temp_dir().join(format!("p2v_uniform_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |name: &str, w: u32, h: u32, gray: bool| {
+            let p = dir.join(name);
+            let img = image::DynamicImage::from(image::RgbImage::from_pixel(w, h, image::Rgb([90, 90, 90])));
+            if gray { img.to_luma8().save(&p) } else { img.save(&p) }.unwrap();
+            p
+        };
+        let jpg = save("a.jpg", 64, 48, false);
+        let jpg2 = save("b.jpg", 64, 48, false);
+        let png = save("a.png", 64, 48, false);
+        let same = |a: &PathBuf, b: &PathBuf| photos_are_uniform(&[a.clone(), b.clone()]);
+        assert!(same(&jpg, &jpg2));
+        assert!(same(&png, &save("b.png", 64, 48, false)));
+        assert!(!same(&jpg, &save("turned.jpg", 48, 64, false)), "寬高對調");
+        assert!(!same(&png, &save("wide.png", 65, 48, false)), "差一個像素");
+        assert!(!same(&jpg, &save("gray.jpg", 64, 48, true)), "灰階 JPG");
+        assert!(!same(&png, &save("gray.png", 64, 48, true)), "灰階 PNG");
+        assert!(!same(&jpg, &png), "格式不同");
+
+        // png 改名成 .jpg：看內容，不看副檔名
+        let fake = dir.join("fake.jpg");
+        std::fs::copy(&png, &fake).unwrap();
+        assert!(!same(&jpg, &fake));
+        assert!(same(&png, &fake));
+
+        // 同樣大小、EXIF 方向不同：轉正之後寬高就不一樣了。兩種位元組順序都要讀得到
+        let with_exif = |name: &str, le: bool, o: u8| {
+            let mut tiff: Vec<u8> = if le { b"II*\0\x08\0\0\0\x01\0".to_vec() } else { b"MM\0*\0\0\0\x08\0\x01".to_vec() };
+            tiff.extend(if le { [0x12, 1, 3, 0, 1, 0, 0, 0, o, 0, 0, 0] } else { [1, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0] });
+            tiff.extend([0; 4]);
+            let len = (2 + 6 + tiff.len()) as u16;
+            let src = std::fs::read(&jpg).unwrap();
+            let p = dir.join(name);
+            std::fs::write(&p, [&src[..2], &[0xFF, 0xE1], &len.to_be_bytes(), b"Exif\0\0", &tiff, &src[2..]].concat()).unwrap();
+            p
+        };
+        let (le1, le6) = (with_exif("le1.jpg", true, 1), with_exif("le6.jpg", true, 6));
+        let (be1, be6) = (with_exif("be1.jpg", false, 1), with_exif("be6.jpg", false, 6));
+        assert!(same(&jpg, &le1) && same(&jpg, &be1) && same(&le6, &be6), "方向相同");
+        assert!(!same(&jpg, &le6) && !same(&be1, &be6), "方向不同");
+
+        // 壞檔、讀不到的檔不能當成一樣；只有一張時沒有「不一樣」可言
+        let junk = dir.join("junk.jpg");
+        std::fs::write(&junk, &std::fs::read(&jpg).unwrap()[..12]).unwrap();
+        assert!(!same(&junk, &junk) && !same(&jpg, &dir.join("none.jpg")));
+        assert!(photos_are_uniform(&[junk]) && photos_are_uniform(&[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 尺寸、格式、色彩或裁切不一樣的照片混在一起，每一張都要在、順序對、長度對。
+    /// 要有 ffmpeg：cargo test --release mixed_photos_video -- --ignored
+    #[test]
+    #[ignore]
+    fn mixed_photos_video() {
+        let dir = std::env::temp_dir().join(format!("p2v_mixphoto_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let level = |i: usize| (30 + i * 67 % 200) as u8;
+        // 左半邊固定全黑、右半邊是這張的亮度：有沒有裁到右半邊看得出來
+        let half = |i: usize, w: u32, h: u32| {
+            image::RgbImage::from_fn(w, h, |x, _| image::Rgb([if x * 2 < w { 0 } else { level(i) }; 3]))
+        };
+        let flat = |i: usize, w: u32, h: u32| image::RgbImage::from_pixel(w, h, image::Rgb([level(i); 3]));
+        let save = |name: &str, i: usize, img: image::DynamicImage, ext: &str| {
+            let p = dir.join(format!("{name}_{i}.{ext}"));
+            img.save(&p).unwrap();
+            p
+        };
+        let n = 6usize;
+        let right = Adjustments { crop: Crop { x0: 0.5, ..Crop::default() }, ..Adjustments::default() };
+        let none = Adjustments::default();
+        let make = |name: &str, f: &dyn Fn(usize) -> (image::DynamicImage, &'static str)| -> Vec<PathBuf> {
+            (0..n).map(|i| { let (img, ext) = f(i); save(name, i, img, ext) }).collect()
+        };
+        let sizes = make("sizes", &|i| (flat(i, 160 + 20 * i as u32, 120).into(), "png"));
+        let halves = make("halves", &|i| (if i < 3 { flat(i, 320, 180) } else { flat(i, 180, 320) }.into(), "jpg"));
+        let formats = make("formats", &|i| (flat(i, 160, 120).into(), ["jpg", "png", "bmp", "tiff"][i % 4]));
+        let gray = make("gray", &|i| {
+            let img = image::DynamicImage::from(flat(i, 160, 120));
+            (if i % 2 == 0 { img } else { img.to_luma8().into() }, "png")
+        });
+        let cropped = make("cropped", &|i| (half(i, 160 + 20 * i as u32, 120).into(), "png"));
+        let same = make("same", &|i| (half(i, 600, 400).into(), "png"));
+        // 主體追蹤：每張各切一塊，大小差一點點
+        let track: HashMap<PathBuf, Adjustments> = same
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let d = i as f32 * 0.013;
+                let crop = Crop { x0: 0.55, y0: 0.1 + d, x1: 0.95, y1: 0.7, ..Crop::default() };
+                (p.clone(), Adjustments { crop, ..Adjustments::default() })
+            })
+            .collect();
+        let no = HashMap::new();
+        let cases: [(&str, &[PathBuf], &Adjustments, &HashMap<PathBuf, Adjustments>); 7] = [
+            ("尺寸都不同", &sizes, &none, &no),
+            ("橫的接直的", &halves, &none, &no),
+            ("格式混放", &formats, &none, &no),
+            ("灰階混彩色", &gray, &none, &no),
+            ("尺寸不同＋整批裁切", &cropped, &right, &no),
+            ("尺寸相同＋整批裁切", &same, &right, &no),
+            ("每張裁切不同", &same, &none, &track),
+        ];
+        let subs = SubtitleJob { style: SubtitleStyle::default(), font: None, entries: Vec::new(), images: Vec::new() };
+        let mut bad = Vec::new();
+        for (name, photos, adj, over) in cases {
+            for kb in [false, true] {
+                let out = dir.join("out.mp4");
+                let fx = OutputFx { transition: Transition::None, ken_burns: kb, fade_out: false, music: None };
+                let (w, h) = (192usize, 108usize);
+                let res = Resolution { w: w as u32, h: h as u32 };
+                run_conversion(photos, &vec![10; n], 100, OutputFormat::Mp4, res, adj, over, &subs, &fx, &out, &|_| {}).unwrap();
+                let mut got: Vec<u8> = Vec::new();
+                let mut cmd = FfmpegCommand::new();
+                cmd.input(out.to_string_lossy()).args(["-fps_mode", "passthrough"]).rawvideo();
+                for ev in cmd.spawn().unwrap().iter().unwrap() {
+                    if let FfmpegEvent::OutputFrame(f) = ev {
+                        got.push(f.data[(h / 2 * w + w / 2) * 3]);
+                    }
+                }
+                let k = if kb { 3 } else { 1 };
+                let want: Vec<u8> = (0..n).flat_map(|i| vec![level(i); k]).collect();
+                if got.len() != want.len() || got.iter().zip(&want).any(|(a, b)| a.abs_diff(*b) > 8) {
+                    bad.push(format!("{name}（動態縮放 {kb}）：{got:?}，應為 {want:?}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let left = (0..n).filter(|i| temp_path(&format!("frame_{i}.png")).exists()).count();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert_eq!(left, 0, "暫存圖沒清掉");
     }
 
     /// 疊圖與斜體文字真的轉一次：PNG 只在它那幾張出現、GIF 出現時從第一格開始動、
