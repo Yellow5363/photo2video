@@ -66,6 +66,10 @@ mod theme {
     pub const CARD: Color32 = Color32::from_rgb(0x31, 0x33, 0x3A); // 卡片、按鈕
     pub const CARD_HOVER: Color32 = Color32::from_rgb(0x3A, 0x3C, 0x45);
     pub const BORDER: Color32 = Color32::from_rgb(0x3E, 0x40, 0x49);
+    /// 展開的選單（下拉選單、右鍵選單、功能表）與提示框的底色。原本跟側欄同色，
+    /// 疊在側欄上分不出哪塊是選單（使用者要求換一個顏色）
+    pub const POPUP: Color32 = Color32::from_rgb(0x13, 0x1D, 0x33);
+    pub const POPUP_BORDER: Color32 = Color32::from_rgb(0x3C, 0x52, 0x88);
     /// 兩欄之間那種「獨立畫在大片深色背景上」的分隔線。
     /// BORDER 是貼著元件的邊框，靠元件本身的底色襯著才看得出來；
     /// 長線孤零零畫在背景上用 BORDER 幾乎看不見，要亮一階
@@ -12144,6 +12148,7 @@ impl App {
         let mut pick_source = false;
         let mut cancel = false;
         egui::Window::new("依拍攝時間設張數")
+            .frame(dialog_frame(ctx))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -12718,6 +12723,7 @@ impl App {
         let mut cancel = false;
         let busy = vi.running.is_some();
         egui::Window::new("從影片取格")
+            .frame(dialog_frame(ctx))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -15342,6 +15348,8 @@ impl App {
                 egui::ComboBox::from_id_salt("track_bird")
                     .selected_text(egui::RichText::new(self.track.bird.label()).size(14.0))
                     .width(150.0)
+                    // 預設的高度上限（200）只放得下六項，最後的「其它」要捲動才看得到
+                    .height(520.0)
                     .show_ui(ui, |ui| {
                         for b in BirdKind::ALL {
                             ui.selectable_value(&mut self.track.bird, b, b.label());
@@ -17670,6 +17678,7 @@ impl App {
         let mut start_update: Option<String> = None;
         let mut restart_now = false;
         egui::Window::new("關於")
+            .frame(dialog_frame(ctx))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -34619,6 +34628,13 @@ impl eframe::App for App {
 
 // ---------- UI 元件與主題 ----------
 
+/// 對話視窗的外框：底色與側欄相同，不跟著選單的 [`theme::POPUP`] 走
+fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.style())
+        .fill(theme::PANEL)
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(60)))
+}
+
 /// 套用整體深色主題
 fn apply_theme(ctx: &egui::Context) {
     use egui::{
@@ -34644,7 +34660,9 @@ fn apply_theme(ctx: &egui::Context) {
     let mut v = Visuals::dark();
     v.override_text_color = Some(theme::TEXT);
     v.panel_fill = theme::PANEL;
-    v.window_fill = theme::PANEL;
+    // egui 的選單、提示框與對話視窗共用這兩個值；對話視窗另外用 dialog_frame 換回面板色
+    v.window_fill = theme::POPUP;
+    v.window_stroke = Stroke::new(1.0, theme::POPUP_BORDER);
     v.extreme_bg_color = Color32::from_rgb(0x1B, 0x1C, 0x20);
     v.faint_bg_color = theme::CARD;
     v.window_corner_radius = CornerRadius::same(10);
