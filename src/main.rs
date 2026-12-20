@@ -15287,24 +15287,6 @@ impl App {
             // 收起追蹤再把它放回原本的樣子
             let was_open = self.sec_track_open;
             section_toggle(ui, "主體追蹤", &mut self.sec_track_open);
-            // 鳥種：各鳥種找頭、對準眼睛的線索不同（見 BirdKind）。改了要重跑
-            // 自動框選才會套用
-            if self.sec_track_open {
-                ui.label(egui::RichText::new("鳥種類").size(12.5).color(theme::TEXT_WEAK));
-                ui.add_enabled_ui(!self.track.busy(), |ui| {
-                    egui::ComboBox::from_id_salt("track_bird")
-                        .selected_text(egui::RichText::new(self.track.bird.label()).size(12.5))
-                        .width(88.0)
-                        .show_ui(ui, |ui| {
-                            for b in BirdKind::ALL {
-                                ui.selectable_value(&mut self.track.bird, b, b.label());
-                            }
-                        })
-                        .response
-                        .on_hover_text("要找的鳥種。各鳥種的特徵不同；五色鳥、八色鳥、翠鳥、灰澤鵟調校過，
-其他鳥種先用通用的找法。改了之後重按「自動框選主體」才會套用");
-                });
-            }
             if self.sec_track_open != was_open {
                 if self.sec_track_open {
                     self.adjust_open_before_track = self.sec_adjust_open;
@@ -15350,6 +15332,29 @@ impl App {
         // 那是還沒算完，不是真的沒框到，別拿它嚇人也別讓它變成可按的動作
         let unsure = if busy { Vec::new() } else { self.track_unsure() };
         let manual = self.track.manual_count();
+
+        // 鳥種：各鳥種找頭、對準眼睛的線索不同（見 BirdKind）。是自動框選之前要先
+        // 決定的事，所以自成一行放在按鈕正上方；擠在標題列會被「清除追蹤」蓋住、
+        // 也不明顯（使用者回報）
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("鳥種類").size(14.0).color(theme::TEXT));
+            ui.add_enabled_ui(!busy, |ui| {
+                egui::ComboBox::from_id_salt("track_bird")
+                    .selected_text(egui::RichText::new(self.track.bird.label()).size(14.0))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for b in BirdKind::ALL {
+                            ui.selectable_value(&mut self.track.bird, b, b.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "要找的鳥種，各鳥種的找法不同；清單裡沒有的選「其它」，用通用的找法。\n\
+                         改了之後重按「自動框選主體」才會套用",
+                    );
+            });
+        });
+        ui.add_space(8.0);
 
         // ① 自動框選（整批重來一次；手動框留著）
         if busy {
