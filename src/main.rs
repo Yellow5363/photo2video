@@ -9952,7 +9952,7 @@ struct BackupClicks {
 /// 統計列尾巴那兩顆展開鈕，被按的是哪一顆（見 [`ui_backup_stats`]）
 #[derive(Clone, Copy)]
 enum BackupToggle {
-    /// 「看清單」：要動到的檔案
+    /// 「看清單」：要動到的檔案，加上目的較新、留著不動的那幾個
     List,
     /// 「看略過的」：被當作不存在的那幾個
     Ignored,
@@ -33223,7 +33223,7 @@ impl App {
                 }
                 // 清單預設收著，按了才攤開（只有一組也一樣，見 expanded 的說明）
                 let open = self.backup.expanded == Some(i);
-                let can_open = !plan.actions.is_empty();
+                let can_open = !plan.actions.is_empty() || !plan.newer_dst.is_empty();
                 let ignored_open = self.backup.show_ignored == Some(i);
                 let can_ignored = !plan.ignored.is_empty();
                 match ui_backup_stats(
@@ -33810,15 +33810,22 @@ impl App {
                     let waiting = std::mem::take(&mut self.backup.pending_run);
                     let multi = self.backup.pairs.len() > 1;
                     let (mut planned, mut todo, mut same) = (0usize, 0usize, 0usize);
+                    let mut newer = 0usize;
                     for p in self.backup.pairs.iter().filter_map(|p| p.plan.as_ref()) {
                         planned += 1;
                         todo += p.actions.len();
                         same += p.same;
+                        newer += p.newer_dst.len();
                     }
                     if planned == 0 {
                         // 每一組都比不了：原因各組底下都有，上面再提一句
                         self.backup.error =
                             self.backup.pairs.iter().find_map(|p| p.error.clone());
+                    } else if todo == 0 && newer > 0 {
+                        // 沒有事要做，但兩邊並不一樣，不能說「已經一樣」
+                        self.backup.result = Some(format!(
+                            "沒有要備份的檔案（相同 {same} 個；目的較新、留著不動 {newer} 個）"
+                        ));
                     } else if todo == 0 {
                         self.backup.result = Some(if multi {
                             format!("能比對的每一組都已經一樣（共 {same} 個檔案）")
@@ -36792,14 +36799,15 @@ fn ui_backup_stats(
         );
         // 目的比較新的那幾個不動，但也不是「相同」——不講一聲的話，
         // 數字加起來對不上，看起來像漏掉了
-        if plan.newer_dst > 0 {
+        if !plan.newer_dst.is_empty() {
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new(format!("目的較新 {}（不動）", plan.newer_dst))
+                egui::RichText::new(format!("目的較新 {}（不動）", plan.newer_dst.len()))
                     .size(12.5)
                     .color(theme::TEXT_WEAK),
             )
-            .tip("這幾個檔案目的資料夾裡的比較新，備份只往目的寫，所以原封不動留著");
+            .tip("這幾個檔案目的資料夾裡的比較新，備份只往目的寫，所以原封不動留著。\n\
+                 是哪幾個列在清單最上面");
         }
         // 隱藏檔沒被算進去，數字會跟檔案總管對不上，講一聲
         if !plan.ignored.is_empty() {
@@ -36892,7 +36900,11 @@ fn ui_backup_ignored(ui: &mut egui::Ui, plan: &backup::Plan, salt: usize, max_h:
     ui.add_space(4.0);
 }
 
-/// 比對結果的檔案清單：要動到的每一個檔案一列（統計在 [`ui_backup_stats`]）。
+/// 比對結果的檔案清單：目的較新、留著不動的那幾個，接著是要動到的檔案，
+/// 一個一列（統計在 [`ui_backup_stats`]）。
+///
+/// 目的較新的排最前面：它們是這次**沒備份到**的，排在最後的話，
+/// 前面幾百列「新增」會把它們推到要一直捲才看得到的地方。
 /// `salt` 是第幾組，各組的捲動位置才不會混在一起
 fn ui_backup_list(
     ui: &mut egui::Ui,
@@ -36903,13 +36915,15 @@ fn ui_backup_list(
     max_h: f32,
 ) {
     use backup::Kind;
-    if plan.actions.is_empty() {
+    if plan.actions.is_empty() && plan.newer_dst.is_empty() {
         return;
     }
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    let shown = plan.actions.len().min(BACKUP_LIST_MAX);
+    // 上限各自算，哪一種多都不會把另一種整個擠掉
+    let newer = &plan.newer_dst[..plan.newer_dst.len().min(BACKUP_LIST_MAX)];
+    let shown = newer.len() + plan.actions.len().min(BACKUP_LIST_MAX);
     // 每一列的高度要固定，show_rows 才算得出捲軸該多長：動作那一欄至少
     // 16，路徑那格是 12 號字，取較高的那個，列裡的每樣東西都不超過它
     let row_h = ui
@@ -36923,8 +36937,11 @@ fn ui_backup_list(
         .max_height(max_h)
         .auto_shrink([false, true])
         .show_rows(ui, row_h, shown, |ui, range| {
-            for a in &plan.actions[range] {
-                ui.horizontal(|ui| {
+            for i in range {
+                let (label, color, rel, bytes) = if let Some(f) = newer.get(i) {
+                    ("目的較新", theme::TEXT_WEAK, &f.rel, f.bytes)
+                } else {
+                    let a = &plan.actions[i - newer.len()];
                     let color = match a.kind {
                         Kind::Copy => theme::SUCCESS,
                         Kind::Update => theme::ACCENT,
@@ -36937,6 +36954,9 @@ fn ui_backup_list(
                             }
                         }
                     };
+                    (a.kind.label(), color, &a.rel, a.bytes)
+                };
+                ui.horizontal(|ui| {
                     // 動作那一欄對齊：路徑才不會參差不齊。寬度照最長的那個
                     // 字串（「目的地多餘檔案」七個字）留；高度就是一列的高度
                     let (rect, _) =
@@ -36944,17 +36964,17 @@ fn ui_backup_list(
                     ui.painter().text(
                         egui::pos2(rect.left(), rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        a.kind.label(),
+                        label,
                         egui::FontId::proportional(11.5),
                         color,
                     );
-                    // 三種動作寫的都是目的那一邊（拷過去、蓋過去、刪掉都在
-                    // 那裡發生），所以列完整路徑：哪一顆硬碟、哪一層資料夾，
+                    // 每一種寫的都是目的那一邊（拷過去、蓋過去、刪掉、留著不動
+                    // 都在那裡發生），所以列完整路徑：哪一顆硬碟、哪一層資料夾，
                     // 不必自己拿上面兩列的路徑接一次
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                write_to.join(&a.rel).to_string_lossy().into_owned(),
+                                write_to.join(rel).to_string_lossy().into_owned(),
                             )
                             .size(12.0)
                             .color(theme::TEXT),
@@ -36962,7 +36982,7 @@ fn ui_backup_list(
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.label(
-                        egui::RichText::new(backup::fmt_size(a.bytes))
+                        egui::RichText::new(backup::fmt_size(bytes))
                             .size(11.0)
                             .color(theme::TEXT_WEAK),
                     );
@@ -36970,6 +36990,17 @@ fn ui_backup_list(
             }
         });
     // 放在捲動區外面：捲到哪裡都看得到「還有沒列出來的」
+    if plan.newer_dst.len() > BACKUP_LIST_MAX {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "…目的較新的另外還有 {} 個（只列前 {BACKUP_LIST_MAX} 個）",
+                plan.newer_dst.len() - BACKUP_LIST_MAX
+            ))
+            .size(11.5)
+            .color(theme::TEXT_WEAK),
+        );
+    }
     if plan.actions.len() > BACKUP_LIST_MAX {
         ui.add_space(4.0);
         ui.label(

@@ -89,7 +89,16 @@ pub struct Action {
     pub bytes: u64,
 }
 
-/// 比對的結果：要動的都在 `actions` 裡，沒動的只留一個數字。
+/// 兩邊都有、目的那份比較新，因此原封不動留著的一個檔案
+#[derive(Clone)]
+pub struct NewerDst {
+    /// 相對於資料夾根的路徑
+    pub rel: PathBuf,
+    /// 目的那一份的大小（清單上寫的是目的的路徑，大小也跟著寫那一份）
+    pub bytes: u64,
+}
+
+/// 比對的結果：要動的都在 `actions` 裡，一樣的只留一個數字。
 ///
 /// 不把「兩邊一樣」的那幾萬個檔案也收進清單：使用者不會去看，
 /// 但十萬筆 PathBuf 是實打實的幾十 MB
@@ -98,14 +107,15 @@ pub struct Plan {
     pub actions: Vec<Action>,
     /// 兩邊一模一樣、不必動的檔案數
     pub same: usize,
-    /// 目的那份比較新、因此原封不動留著的檔案數。
+    /// 目的那份比較新、因此原封不動留著的檔案，照路徑排好。
     ///
-    /// 只往目的寫，所以這幾個不是「要做的事」——但也不是「相同」，
-    /// 不另外算一份的話，畫面上的數字會兜不起來。
+    /// 只往目的寫，所以這幾個不是「要做的事」，不能放進 `actions`（件數、
+    /// 進度、確認框都照它算）——但也不是「相同」，而且是**沒備份到**的，
+    /// 使用者要看得到是哪幾個。
     ///
-    /// 取消「不覆蓋目的比較新的檔案」時這裡會是 0，那幾個檔案改成排進
+    /// 取消「不覆蓋目的比較新的檔案」時這裡會是空的，那幾個檔案改成排進
     /// [`Kind::Overwrite`]
-    pub newer_dst: usize,
+    pub newer_dst: Vec<NewerDst>,
     /// 掃描時讀不到、只好跳過的資料夾（權限不足、被別的程式鎖住之類）
     pub skipped: Vec<String>,
     /// 當作不存在的隱藏／系統檔與 macOS 雜檔（兩邊加總，見 [`is_junk`]），
@@ -462,7 +472,7 @@ pub fn plan(
 
     let mut actions: Vec<Action> = Vec::new();
     let mut same = 0usize;
-    let mut newer_dst = 0usize;
+    let mut newer_dst: Vec<NewerDst> = Vec::new();
     for (k, s) in &a {
         match b.get(k) {
             // 目的沒有：直接拷過去
@@ -479,7 +489,10 @@ pub fn plan(
                 }),
                 // 目的那份比較新：只往目的寫，所以原封不動留著。
                 // 除非使用者自己取消了「不覆蓋目的比較新的檔案」
-                Some(false) if keep_newer => newer_dst += 1,
+                Some(false) if keep_newer => newer_dst.push(NewerDst {
+                    rel: d.rel.clone(),
+                    bytes: d.len,
+                }),
                 Some(false) => actions.push(Action {
                     rel: s.rel.clone(),
                     kind: Kind::Overwrite,
@@ -512,6 +525,7 @@ pub fn plan(
             .cmp(&y.kind.order())
             .then_with(|| x.rel.cmp(&y.rel))
     });
+    newer_dst.sort_by(|x, y| x.rel.cmp(&y.rel));
     Ok(Plan {
         actions,
         same,
@@ -1165,7 +1179,12 @@ mod tests {
         assert_eq!(got.get("目的比較新.txt"), None, "目的比較新的不能排進待辦");
         assert_eq!(got.len(), 3, "兩邊一樣的那個也不該被排進待辦");
         assert_eq!(p.same, 1);
-        assert_eq!(p.newer_dst, 1, "目的比較新的要另外算一份給畫面顯示");
+        let newer: Vec<_> = p.newer_dst.iter().map(|f| (f.rel.clone(), f.bytes)).collect();
+        assert_eq!(
+            newer,
+            [(PathBuf::from("目的比較新.txt"), 3)],
+            "目的比較新的要另外列出是哪一個，大小寫目的那一份"
+        );
 
         // 整批做完，來源那一份還是原來的內容
         for a in &p.actions {
@@ -1195,14 +1214,14 @@ mod tests {
         write_at(&dst.join("來源比較新.txt"), "old", 600);
 
         let keep = plan(&src, &dst, true, true, &AtomicBool::new(false)).unwrap();
-        assert_eq!(keep.newer_dst, 1, "預設要原封不動留著");
+        assert_eq!(keep.newer_dst.len(), 1, "預設要原封不動留著");
         assert_eq!(keep.count(Kind::Overwrite), 0);
 
         let p = plan(&src, &dst, true, false, &AtomicBool::new(false)).unwrap();
         let got = kinds(&p);
         assert_eq!(got.get("目的比較新.txt"), Some(&Kind::Overwrite));
         assert_eq!(got.get("來源比較新.txt"), Some(&Kind::Update), "一般更新不受影響");
-        assert_eq!(p.newer_dst, 0, "已經排進待辦了就不能再算一份，數字會兜不起來");
+        assert!(p.newer_dst.is_empty(), "已經排進待辦了就不能再算一份，數字會兜不起來");
 
         for a in &p.actions {
             apply(a, &src, &dst, true).unwrap();
