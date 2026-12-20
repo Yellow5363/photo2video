@@ -3858,12 +3858,17 @@ fn decode_overlay_preview(path: &Path) -> Result<OverlayFrames, String> {
 /// 只在 `window` 這段時間顯示，結果標成 `next`。
 ///
 /// 靜態圖只有一格，overlay 會一直沿用它（eof_action 預設 repeat）。
-/// GIF 的時間軸平移到它出現的那一刻，出現時才從第一格開始動
+/// GIF 的時間軸平移到它出現的那一刻，出現時才從第一格開始動；用 loop 濾鏡一直重播。
+/// 不用輸入端的 -stream_loop：ffmpeg 6.0 會漏掉最後一格停留的時間，越播越亂；
+/// 也不用 -ignore_loop：檔案本身沒設定循環的 GIF 只會播一次。
+/// 重播後要先對齊影片的格率（`fps`）：ffmpeg 6.0 的 overlay 拿預先讀進來的下一格的時間
+/// 判斷 enable，GIF 的下一格晚於顯示區間時，眼前這一格會跟著消失
 fn image_overlay_filter(
     im: &ImageJob,
     input: usize,
     (w, h): (u32, u32),
     (a, b): (f64, f64),
+    fps: &str,
     cur: &str,
     tag: &str,
     next: &str,
@@ -3871,7 +3876,7 @@ fn image_overlay_filter(
     let pw = ((im.w as f64 * w as f64).round() as i64).max(2);
     let mut f = format!("[{input}:v]");
     if is_gif_path(&im.path) {
-        f.push_str(&format!("setpts=PTS-STARTPTS+{a:.3}/TB,"));
+        f.push_str(&format!("loop=loop=-1:size=32767:start=0,setpts=PTS-STARTPTS+{a:.3}/TB,fps={fps},"));
     }
     f.push_str(&format!("format=rgba,scale={pw}:-1"));
     if im.opacity < 0.995 {
@@ -40398,6 +40403,7 @@ fn run_conversion(
                 first_image_input + j,
                 (w, h),
                 (ea, eb),
+                &out_fps_str,
                 &cur,
                 &format!("i{j}"),
                 &format!("v{}", n + 1),
@@ -40481,12 +40487,9 @@ fn run_conversion(
             cmd.args(["-stream_loop", "-1"]);
             cmd.input(m.path.to_string_lossy());
         }
-        // 疊圖（編號接在音樂後面，見 first_image_input）。GIF 一直重播到它的
-        // 顯示區間結束，與預覽一樣；總長由 -t 截止
+        // 疊圖（編號接在音樂後面，見 first_image_input）。GIF 的重播在濾鏡裡做
+        //（見 image_overlay_filter）；總長由 -t 截止
         for im in &subs.images {
-            if is_gif_path(&im.path) {
-                cmd.args(["-stream_loop", "-1"]);
-            }
             cmd.input(im.path.to_string_lossy());
         }
         if let Some(fc) = &filter_complex {
@@ -41141,6 +41144,61 @@ mod tests {
         let left = (0..n).filter(|i| temp_path(&format!("frame_{i}.png")).exists()).count();
         assert!(bad.is_empty(), "{}", bad.join("\n"));
         assert_eq!(left, 0, "暫存圖沒清掉");
+    }
+
+    /// GIF 疊圖重播：每一輪、每一格停留的時間都要對，檔案本身沒設定循環的也要一直播。
+    /// 要有 ffmpeg：cargo test --release gif_overlay_loops_video -- --ignored
+    #[test]
+    #[ignore]
+    fn gif_overlay_loops_video() {
+        let dir = std::env::temp_dir().join(format!("p2v_gifloop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (160u32, 120u32);
+        let photos: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let p = dir.join(format!("{i:02}.png"));
+                image::RgbImage::from_pixel(w, h, image::Rgb([100, 100, 100])).save(&p).unwrap();
+                p
+            })
+            .collect();
+        let mut bad = Vec::new();
+        // ffmpeg 的 GIF 輸出：-loop 0＝無限循環、-1＝不寫循環設定
+        for looping in ["0", "-1"] {
+            let gif = dir.join(format!("anim{looping}.gif"));
+            let mut c = FfmpegCommand::new();
+            c.args(["-f", "lavfi", "-i"])
+                .arg("color=c=red:s=16x16:r=5:d=0.2,format=rgb24[a];color=c=blue:s=16x16:r=5:d=0.2,format=rgb24[b];[a][b]concat=n=2:v=1")
+                .args(["-loop", looping])
+                .output(gif.to_string_lossy());
+            assert!(c.spawn().unwrap().wait().unwrap().success());
+            // 紅藍各 0.2 秒，疊在正中央。顯示到最後、中途結束、只露一張
+            for (s, e, want) in [(2, 11, "無無紅紅藍藍紅紅藍藍紅紅"), (1, 7, "無紅紅藍藍紅紅藍無無無無"), (0, 0, "紅無無無無無無無無無無無")] {
+                let im = ImageJob { path: gif.clone(), s, e, x: 0.5, y: 0.5, w: 0.25, rot: 0.0, opacity: 1.0 };
+                let subs = SubtitleJob { style: SubtitleStyle::default(), font: None, entries: Vec::new(), images: vec![im] };
+                let fx = OutputFx { transition: Transition::None, ken_burns: false, fade_out: false, music: None };
+                let out = dir.join("out.mp4");
+                let res = Resolution { w, h };
+                run_conversion(&photos, &[10; 12], 100, OutputFormat::Mp4, res, &Adjustments::default(), &HashMap::new(), &subs, &fx, &out, &|_| {}).unwrap();
+                let mut got = String::new();
+                let mut cmd = FfmpegCommand::new();
+                cmd.input(out.to_string_lossy()).args(["-fps_mode", "passthrough"]).rawvideo();
+                for ev in cmd.spawn().unwrap().iter().unwrap() {
+                    if let FfmpegEvent::OutputFrame(f) = ev {
+                        let i = ((h / 2 * w + w / 2) * 3) as usize;
+                        got.push(match (f.data[i] > 180, f.data[i + 2] > 180) {
+                            (true, false) => '紅',
+                            (false, true) => '藍',
+                            _ => '無',
+                        });
+                    }
+                }
+                if got != want {
+                    bad.push(format!("-loop {looping}：{got}，應為 {want}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// 疊圖與斜體文字真的轉一次：PNG 只在它那幾張出現、GIF 出現時從第一格開始動、
