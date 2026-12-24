@@ -1668,6 +1668,117 @@ const EYE_LIGHT_OUTER_DARK_MIN: usize = 10;
 const EYE_PUPIL_MIN: usize = 6;
 const EYE_RING_MIN: usize = 8;
 
+/// 魚鷹：正面、低頭時看不到眼睛（遠處懸停時眼睛只有幾個像素），改找**額頭**——一大片
+/// 白色、中間一束黑毛（使用者提供的特徵），額頭裡任何一點都算框對。
+///
+/// 照規則寫的「左右亮、中間暗、外側暗」試過不行：尾羽也是亮羽毛夾暗的羽縫，肩上的
+/// 覆羽也有黑白相間，落在頭上的反而變少。改用樣板：拿使用者在 20261222 魚鷹影片框好的
+/// 頭（1783 張）對齊後平均，存在 `assets/osprey_forehead.bin`——[`FH_N`]×[`FH_N`] 格的
+/// 亮度，接著同樣多格的「色偏」（最大減最小頻道），各自減平均、除長度。色偏很要緊：
+/// 白色額頭幾乎沒有顏色，旁邊的褐色羽毛、天空、水面都有；只看亮度時天空亮、背景暗的
+/// 兩段影片互考，落在頭上只從 203 → 490、269 → 291，加上色偏後 203 → 724、269 → 457。
+/// 整套自動框選（每 40 張框 1 張當提示）跑這支影片，十字落在頭上（0.1 個框寬內）前段
+/// 203 → 631/854、後段 343 → 449/917（樣板含這兩段，前一句的互考才是沒看過的成績）
+///
+/// `img` 是框附近裁下來的一塊，(`cx`, `cy`) 是目前十字的位置、`bw` 是框（整批的中位數）的寬，
+/// 都是 `img` 的像素。在十字 [`FH_REACH`] 個框寬內、試幾種頭寬，回傳最像的一點與分數
+pub fn forehead(img: &RgbImage, cx: f32, cy: f32, bw: f32) -> Option<(f32, f32, f32)> {
+    let tpl = forehead_tpl();
+    if bw < 8.0 || tpl.len() != FH_N * FH_N * 2 {
+        return None;
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    // 亮度與色偏的積分圖，任一格的平均都是常數時間
+    let mut il = vec![0f64; (w + 1) * (h + 1)];
+    let mut ic = vec![0f64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let (mut sl, mut sc) = (0f64, 0f64);
+        for x in 0..w {
+            let p = img.get_pixel(x as u32, y as u32);
+            let (r, g, b) = (p[0] as f64, p[1] as f64, p[2] as f64);
+            sl += 0.299 * r + 0.587 * g + 0.114 * b;
+            sc += r.max(g).max(b) - r.min(g).min(b);
+            il[(y + 1) * (w + 1) + x + 1] = il[y * (w + 1) + x + 1] + sl;
+            ic[(y + 1) * (w + 1) + x + 1] = ic[y * (w + 1) + x + 1] + sc;
+        }
+    }
+    let mean = |t: &[f64], x0: f32, y0: f32, x1: f32, y1: f32| -> Option<f32> {
+        let (x0, y0) = (x0.round() as i64, y0.round() as i64);
+        let (x1, y1) = ((x1.round() as i64).max(x0 + 1), (y1.round() as i64).max(y0 + 1));
+        if x0 < 0 || y0 < 0 || x1 > w as i64 || y1 > h as i64 {
+            return None;
+        }
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        let s = t[y1 * (w + 1) + x1] - t[y0 * (w + 1) + x1] - t[y1 * (w + 1) + x0] + t[y0 * (w + 1) + x0];
+        Some((s / ((x1 - x0) * (y1 - y0)) as f64) as f32)
+    };
+    let n = FH_N * FH_N;
+    let mut v = vec![0f32; 2 * n];
+    // 以 (x, y) 為中心、每格 cell 像素的那一塊跟樣板有多像
+    let mut score = |x: f32, y: f32, cell: f32| -> Option<f32> {
+        let half = FH_N as f32 / 2.0;
+        for (k, t) in [&il, &ic].into_iter().enumerate() {
+            for j in 0..FH_N {
+                for i in 0..FH_N {
+                    let (a, b) = (x + (i as f32 - half) * cell, y + (j as f32 - half) * cell);
+                    v[k * n + j * FH_N + i] = mean(t, a, b, a + cell, b + cell)?;
+                }
+            }
+        }
+        let mut s = 0.0;
+        for part in [0..n, n..2 * n] {
+            let m = v[part.clone()].iter().sum::<f32>() / n as f32;
+            let len = v[part.clone()].iter().map(|e| (e - m) * (e - m)).sum::<f32>().sqrt().max(1e-3);
+            s += v[part.clone()].iter().zip(&tpl[part]).map(|(e, t)| (e - m) / len * t).sum::<f32>();
+        }
+        Some(s)
+    };
+    let step = (bw * FH_STEP).max(1.0);
+    let reach = FH_REACH * bw;
+    let nn = (reach / step).ceil() as i32;
+    let mut best: Option<(f32, f32, f32)> = None;
+    for &hf in FH_HEADS {
+        // 樣板涵蓋 1.4 個頭寬
+        let cell = hf * bw * 1.4 / FH_N as f32;
+        for j in -nn..=nn {
+            for i in -nn..=nn {
+                let (x, y) = (cx + i as f32 * step, cy + j as f32 * step);
+                if (x - cx).hypot(y - cy) > reach {
+                    continue;
+                }
+                if let Some(s) = score(x, y, cell) {
+                    if best.is_none_or(|b| s > b.2) {
+                        best = Some((x, y, s));
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+static FOREHEAD_TPL: &[u8] = include_bytes!("../assets/osprey_forehead.bin");
+
+fn forehead_tpl() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| FOREHEAD_TPL.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// 樣板每邊幾格
+const FH_N: usize = 21;
+/// 額頭只在十字這麼近（框寬的幾倍）內找：自動框選錯的多半落在旁邊的肩膀、臉頰（離頭
+/// 四、五十像素，約 0.2 個框寬）；再遠就常被尾羽、翅膀上的花紋騙走
+pub const FH_REACH: f32 = 0.2;
+/// 每隔幾個框寬試一點
+const FH_STEP: f32 = 0.008;
+/// 頭寬試這幾種（框寬的幾倍）：遠處的鳥框得比頭大很多（20261222 影片約 0.18），
+/// 近的框約是頭的兩倍
+const FH_HEADS: &[f32] = &[0.12, 0.15, 0.18, 0.22, 0.27, 0.33, 0.4, 0.5, 0.62, 0.77];
+/// 分數（亮度、色偏兩部分相加，最多約 1.41）到這麼高才搬過去：不設門檻時，碧潭影片（側面、
+/// 十字本來就在頭上）253 張全搬；0.85 以上搬 191 張、都還在頭上，20261222 影片落在頭上的
+/// 只少一點（1220 → 1194/1783）
+pub const FH_MIN: f32 = 0.85;
+
 /// 一張照片哪裡清晰（用網路找頭時用，見 [`net_search`]）：與 [`HeadMaps`] 同一套量法，
 /// 最細的細節強度，以及「細節 ÷ 粗一級的輪廓」（見 [`HeadMaps::crisp_at`]），
 /// 各取全張前 1% 當尺
@@ -3394,6 +3505,25 @@ fn grow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 額頭樣板：檔案大小對得上，而且畫一個「褐色羽毛中一大片白、中間一束黑毛」的頭，
+    /// 十字擺在旁邊的肩膀上，找得回額頭
+    #[test]
+    fn forehead_finds_white_crown() {
+        assert_eq!(forehead_tpl().len(), FH_N * FH_N * 2);
+        let bw = 200.0;
+        let img = RgbImage::from_fn(400, 400, |x, y| {
+            let (dx, dy) = (x as f32 - 200.0, y as f32 - 200.0);
+            if (dx / 20.0).powi(2) + (dy / 26.0).powi(2) <= 1.0 {
+                if dx.abs() <= 3.0 && dy > 2.0 { image::Rgb([40, 35, 30]) } else { image::Rgb([228, 226, 220]) }
+            } else {
+                image::Rgb([110, 78, 58])
+            }
+        });
+        let (x, y, s) = forehead(&img, 235.0, 205.0, bw).expect("找得到");
+        eprintln!("forehead at ({x:.1}, {y:.1}) score {s:.2}");
+        assert!((x - 200.0).hypot(y - 200.0) <= 0.1 * bw, "({x}, {y})");
+    }
 
     /// 畫一張「灰底＋一塊有花紋的方塊」的測試影像，方塊中心在 (cx, cy) 像素
     fn scene(w: usize, h: usize, cx: f32, cy: f32, half: f32) -> Frame {

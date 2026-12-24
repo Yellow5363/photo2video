@@ -4978,7 +4978,7 @@ fn refine_by_eye(
     if todo.is_empty() {
         return HashSet::new();
     }
-    send(TrackMsg::Phase(format!("找眼睛（{} 張）…", todo.len())));
+    send(TrackMsg::Phase(format!("找眼睛、額頭（{} 張）…", todo.len())));
     // 眼睛多大、找多遠都照整批框寬的中位數換算：自動框選剛跑完時每張框大小不一（實測
     // 連拍1 從 191 到 908 像素），框得特別大的那張照它換算，眼睛就找不到了。同一批
     // 連拍頭的大小幾乎不變
@@ -4988,7 +4988,8 @@ fn refine_by_eye(
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     // 每張的候選：（眼睛中心相對座標 x, y, 分數, 離框中心幾個框寬, 黃的嗎）
     type Cand = (f32, f32, f32, f32, bool);
-    let found: Vec<(usize, Subject, Vec<Cand>)> = std::thread::scope(|sc| {
+    // 每張再加上最像的額頭（相對座標 x, y），找不到眼睛時用（見 track::forehead）
+    let found: Vec<(usize, Subject, Vec<Cand>, Option<(f32, f32)>)> = std::thread::scope(|sc| {
         let hs: Vec<_> = todo
             .chunks(todo.len().div_ceil(threads))
             .map(|part| {
@@ -5024,7 +5025,16 @@ fn refine_by_eye(
                                         && if yel { d <= EYE_REACH_FAR && (d <= EYE_REACH || sc >= EYE_FAR_SCORE) } else { d <= EYE_REACH_LIGHT }
                                 })
                                 .collect();
-                            Some((i, s, cands))
+                            // 額頭：只在十字附近找，裁小一塊就夠（樣板最多涵蓋 1.4 × 0.77 個框寬）
+                            let fr = bw * (track::FH_REACH + 0.6);
+                            let (fx0, fy0) = ((cx - fr).max(0.0) as u32, (cy - fr).max(0.0) as u32);
+                            let (fx1, fy1) = (((cx + fr) as u32).min(img.width()), ((cy + fr) as u32).min(img.height()));
+                            let head = (fx1 > fx0 + 8 && fy1 > fy0 + 8)
+                                .then(|| image::imageops::crop_imm(&img, fx0, fy0, fx1 - fx0, fy1 - fy0).to_image())
+                                .and_then(|sub| track::forehead(&sub, cx - fx0 as f32, cy - fy0 as f32, bw))
+                                .filter(|f| f.2 >= track::FH_MIN)
+                                .map(|(x, y, _)| ((fx0 as f32 + x) / w, (fy0 as f32 + y) / h));
+                            Some((i, s, cands, head))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -5036,29 +5046,46 @@ fn refine_by_eye(
     let yellow_n = found.iter().filter(|f| f.2.iter().any(|c| c.4)).count();
     let light_n = found.iter().filter(|f| f.2.iter().any(|c| !c.4)).count();
     let light_ok = (yellow_n as f32) < EYE_LIGHT_BATCH * light_n as f32;
-    let moved: Vec<(usize, Option<Subject>)> = found
+    // 額頭的樣板是從遠處正面懸停、整批都看不到眼睛的影片學來的；近一點、看得到眼睛的批次
+    // （魚鷹連拍5 約三成找得到黃眼圈），頭的大小、角度都不同，額頭常被搬到後腦、脖子上
+    let head_ok = (yellow_n as f32) < FH_EYE_BATCH * found.len() as f32;
+    // 第三項：是不是找到眼睛（不是額頭）
+    let moved: Vec<(usize, Option<Subject>, bool)> = found
         .into_iter()
-        .filter_map(|(i, s, cands)| {
+        .filter_map(|(i, s, cands, head)| {
             let cands: Vec<Cand> = cands.into_iter().filter(|c| c.4 || light_ok).collect();
             // 有把握的框附近有眼睛就用附近的，不去遠處挑
             let near_d = |c: &Cand| c.3 <= if c.4 { EYE_REACH } else { EYE_REACH_LIGHT };
             let near = s.sure() && cands.iter().any(near_d);
-            let (ex, ey, sc, _, yel) = cands.into_iter().filter(|c| !near || near_d(c)).max_by(|a, b| a.2.total_cmp(&b.2))?;
+            // 沒有眼睛就用額頭（正面懸停、低頭時看不到眼睛），都沒有就不動
+            let by_eye = !cands.is_empty();
+            let (ex, ey, sc, yel) = match cands.into_iter().filter(|c| !near || near_d(c)).max_by(|a, b| a.2.total_cmp(&b.2)) {
+                Some((ex, ey, sc, _, yel)) => (ex, ey, sc, yel),
+                None => {
+                    let (x, y) = head.filter(|_| head_ok)?;
+                    (x, y, 0.0, false)
+                }
+            };
             let r = s.rect;
             let (dx, dy) = (ex - (r[0] + r[2]) / 2.0, ey - (r[1] + r[3]) / 2.0);
             let rect = clamp_rect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
             // 找到很像的眼睛就是找到頭了，不必再標要檢查（使用者回報：眼睛找到了卻說要檢查）。
             // 只靠淺色的不算
             let score = if yel && sc >= EYE_SURE_SCORE { s.score.max(TRACK_SURE) } else { s.score };
-            Some((i, Some(Subject { rect, score, ..s })))
+            Some((i, Some(Subject { rect, score, ..s }), by_eye))
         })
         .collect();
-    let done: HashSet<usize> = moved.iter().map(|(i, _)| *i).collect();
+    // 只有找到眼睛的不再找整隻鳥（見 refine_by_whole）；額頭找錯時（翅膀、尾羽上的花紋）
+    // 十字常不在鳥身上，還要讓那一步拉回來
+    let done: HashSet<usize> = moved.iter().filter(|m| m.2).map(|m| m.0).collect();
     if !moved.is_empty() {
-        send(TrackMsg::Boxes(moved));
+        send(TrackMsg::Boxes(moved.into_iter().map(|(i, s, _)| (i, s)).collect()));
     }
     done
 }
+
+/// 整批找得到黃眼圈的不到這麼多成，才在找不到眼睛時改找額頭（見 [`refine_by_eye`]）
+const FH_EYE_BATCH: f32 = 0.1;
 
 /// 頭和眼睛都沒找到的照片（還在要檢查、找眼睛那一趟也沒動到），十字又不在鳥身上時，
 /// 改放在**整隻鳥**的中心（使用者提議，像相機的主體偵測框住整隻鳥那樣，見 [`track::whole_bird`]）：
