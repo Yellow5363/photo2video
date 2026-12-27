@@ -7515,7 +7515,12 @@ enum BoxAct {
     Unbox,
     /// 標成要檢查
     Flag,
+    /// 框放到畫面正中間（那張沒有鳥，見 App::track_center_boxes）
+    Center,
 }
+
+/// 「框在畫面中間」整批一個框都沒有時用的大小（相對寬、高）
+const CENTER_BOX_DEFAULT: (f32, f32) = (0.08, 0.12);
 
 /// 主體框是怎麼來的。決定誰蓋得過誰：**手動框永遠不會被自動框選或追蹤蓋掉**
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11447,6 +11452,54 @@ impl App {
         if any && self.track.applied {
             self.apply_track();
         }
+    }
+
+    /// 把幾張的框一次放到畫面正中間，當成使用者自己框的（使用者要求）：鳥飛出畫面、
+    /// 潛進水裡的那一段，畫面裡根本沒有鳥，自動框選只會框到樹葉、水花上亂跳，
+    /// 鏡頭跟著亂晃。程式自己分辨不出「沒有鳥」——整張找頭的分數在背景雜的
+    /// 側飛鳥身上一樣低（魚鷹影片 1 第 2010～2290 張），所以交給使用者選。
+    /// 一次好幾張時照其中第一張的框（位置與大小）；只有一張、或第一張沒有框時放正中間，
+    /// 大小照這批手動框的中位數，沒有手動框就照全部框的
+    fn track_center_boxes(&mut self, photos: &[PathBuf]) {
+        if photos.is_empty() {
+            return;
+        }
+        let median = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied()
+        };
+        let pick = |manual_only: bool| {
+            let sizes: Vec<(f32, f32)> =
+                self.track.boxes.values().filter(|s| !manual_only || s.src == BoxSrc::Manual).map(|s| s.size()).collect();
+            median(sizes.iter().map(|s| s.0).collect()).zip(median(sizes.iter().map(|s| s.1).collect()))
+        };
+        let (w, h) = pick(true).or_else(|| pick(false)).unwrap_or(CENTER_BOX_DEFAULT);
+        // 一次好幾張時照**第一張**的框（使用者要求：先把第一張框在想要的地方，
+        // 後面整段跟著它），第一張還沒有框才放正中間
+        let rect = self
+            .track_first_selected(photos)
+            .and_then(|(_, s)| s)
+            .map_or([0.5 - w / 2.0, 0.5 - h / 2.0, 0.5 + w / 2.0, 0.5 + h / 2.0], |s| s.rect);
+        // 背景還在跑的話，它算出來的框會蓋掉這幾張，先叫停（同 track_set_subject）
+        self.track_cancel();
+        for photo in photos {
+            self.track.boxes.insert(photo.clone(), Subject::manual(rect));
+            self.track.edited.insert(photo.clone());
+            self.track.edited_auto.insert(photo.clone());
+        }
+        self.track.error = None;
+        if self.track.applied {
+            self.apply_track();
+        }
+    }
+
+    /// 一次好幾張時，裡面照片順序最前面的那一張（編號從 0 起）與它的框；只有一張時 None
+    fn track_first_selected(&self, photos: &[PathBuf]) -> Option<(usize, Option<Subject>)> {
+        if photos.len() < 2 {
+            return None;
+        }
+        let i = self.photos.iter().position(|p| photos.contains(p))?;
+        Some((i, self.track.box_of(&self.photos[i])))
     }
 
     /// 中止背景工作（使用者按取消、照片換掉、關程式）
@@ -15721,6 +15774,31 @@ impl App {
                     {
                         self.track_remove_box(&p);
                     }
+                    // 沒有鳥的一段（使用者要求）：多選時一次處理選取的那幾張
+                    let mut which: Vec<PathBuf> = self.sel_in_view().into_iter().map(|k| self.photos[k].clone()).collect();
+                    if !which.contains(&p) {
+                        which.push(p.clone());
+                    }
+                    let label = match self.track_first_selected(&which) {
+                        Some((k, Some(_))) => format!("⊙ 選取的 {} 張都框在第 {} 張的位置", which.len(), k + 1),
+                        Some(_) => format!("⊙ 選取的 {} 張框在畫面中間", which.len()),
+                        None => "⊙ 這張框在畫面中間".to_string(),
+                    };
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(
+                            "畫面裡沒有鳥（飛出畫面、潛進水裡）時用：鏡頭就停住不亂晃。\n\
+                             選了好幾張時，全部框在選取裡第一張的位置（大小也一樣），\n\
+                             所以可以先把第一張框在想要的地方；第一張沒有框、或只選一張時放正中間。\n\
+                             算你自己框的，重跑自動框選或追蹤都不會改掉。\n\
+                             一整段：點第一張，按住 Shift 再點最後一張，再按這裡",
+                        )
+                        .clicked()
+                    {
+                        self.track_center_boxes(&which);
+                        self.multi_sel.clear();
+                        self.mark_preview_dirty();
+                    }
                 });
             }
             ui.label(
@@ -17151,6 +17229,21 @@ impl App {
                                             ui.close_menu();
                                         }
                                     }
+                                }
+                                // 沒有鳥的那幾張（還沒有框的也能用）
+                                if track_on {
+                                    let multi = self.multi_sel.len() > 1 && self.multi_sel.contains(photo);
+                                    if ui
+                                        .button(if multi { "⊙ 選取的都框在第一張的位置" } else { "⊙ 框在畫面中間" })
+                                        .on_hover_text(
+                                            "畫面裡沒有鳥（飛出畫面、潛進水裡）時用，鏡頭停住不亂晃。\n\
+                                             多選時照選取裡第一張的框；第一張沒有框、或只有這一張時放正中間",
+                                        )
+                                        .clicked()
+                                    {
+                                        box_act = Some((i, BoxAct::Center));
+                                        ui.close_menu();
+                                    }
                                     ui.separator();
                                 }
                                 if let Some(f) = photo_fps_editor(ui, i, fps_now, self.fps) {
@@ -17252,6 +17345,7 @@ impl App {
                 BoxAct::Fine => self.track_set_flag(&which, false),
                 BoxAct::Flag => self.track_set_flag(&which, true),
                 BoxAct::Unbox => self.track_remove_boxes(&which),
+                BoxAct::Center => self.track_center_boxes(&which),
             }
             // 預覽跟著換：「這張沒問題」跟面板上的按鈕一樣跳到下一張要檢查的，
             // 其他的停在按右鍵的那一張（使用者回報：右鍵處理完畫面沒更新）
