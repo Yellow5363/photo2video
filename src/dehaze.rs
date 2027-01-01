@@ -1094,6 +1094,15 @@ pub struct SmokeParams {
     /// 扣下去整片會被壓暗。關掉則整張一視同仁——煙真的飄到地面、
     /// 或畫面裡根本沒有地景時才需要
     pub sky_only: bool,
+    /// 天空下緣 0~100（佔畫面高度的百分比）：「只處理天空」的範圍至少要做到多低，
+    /// 0＝照自動判的天際線。
+    ///
+    /// 自動判的水平線寧可估高（見 [`SkyProbe::sea`]）：煙貼著對岸飄成一整片時，
+    /// 乾淨夜空只剩上半張，界線會切在煙火中段、下面的煙完全沒扣到，強度拉滿
+    /// 也沒用（實照 A1209447、A1209448）。這條讓使用者自己往下指定。
+    /// 用絕對位置而不是「比自動低多少」：同一個機位的對岸在同一個高度，
+    /// 自動判的線卻隨每張的煙量跑，整批共用一個絕對值才會都對
+    pub sky_low: i32,
     /// 遮色片：只在這些形狀蓋到的地方去煙；空的＝整張照片
     pub shapes: Vec<Shape>,
     /// 形狀邊緣的羽化寬度 0~100（相對於形狀本身的尺度）。
@@ -1169,6 +1178,7 @@ impl Default for SmokeParams {
             core_feather: CORE_FEATHER,
             restore_trails: true,
             sky_only: true,
+            sky_low: 0,
             shapes: Vec::new(),
             feather: 25,
             mask_density: 80,
@@ -1196,6 +1206,7 @@ impl SmokeParams {
         s.tolerance = s.tolerance.clamp(0, 100);
         s.sky_clean = s.sky_clean.clamp(0, 100);
         s.sky_range = s.sky_range.clamp(0, 100);
+        s.sky_low = s.sky_low.clamp(0, 100);
         s.sky_tint = s.sky_tint.clamp(0, 100);
         s.cloud_range = s.cloud_range.clamp(0, 100);
         s.shapes = s
@@ -2701,8 +2712,9 @@ pub fn debug_sky_seed(img: &RgbImage, params: &SmokeParams) -> RgbImage {
 const REGION_LONG_EDGE: u32 = 1600;
 
 /// 一張影像的天空範圍（原尺寸的權重平面）：縮到 [`REGION_LONG_EDGE`] 算、再放大回來。
-/// `source_long`＝原圖長邊、`sea`＝水平線，同 [`sky_region`]
-fn sky_region_of(img: &RgbImage, source_long: f32, sea: f32) -> Plane {
+/// `source_long`＝原圖長邊、`sea`＝水平線，同 [`sky_region`]；
+/// `low`＝使用者指定的天空下緣（見 [`SmokeParams::sky_low`]），0 就照自動判的
+fn sky_region_of(img: &RgbImage, source_long: f32, sea: f32, low: i32) -> Plane {
     let (fw, fh) = (img.width() as usize, img.height() as usize);
     let small = shrink(img, REGION_LONG_EDGE);
     let (sw, sh) = (small.width() as usize, small.height() as usize);
@@ -2711,7 +2723,23 @@ fn sky_region_of(img: &RgbImage, source_long: f32, sea: f32) -> Plane {
         .pixels()
         .map(|px| [lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize]])
         .collect();
-    let r = sky_region(&lin, sw, sh, source_long, sea);
+    let mut r = sky_region(&lin, sw, sh, source_long, sea);
+    if low > 0 {
+        // 只往下延、不往上收：自動判得比較低的地方照自動的。羽化與 sky_region 同寬
+        let h = low.min(100) as f32 / 100.0 * sh as f32;
+        let feather = (sh as f32 * 0.01).max(2.0);
+        for (yy, row) in r.d.chunks_exact_mut(sw).enumerate() {
+            // 拉到 100 就是整張，底邊不留羽化
+            let w = if low >= 100 {
+                1.0
+            } else {
+                1.0 - smoothstep(h - feather, h + feather, yy as f32)
+            };
+            for v in row {
+                *v = v.max(w);
+            }
+        }
+    }
     if sw == fw && sh == fh {
         r
     } else {
@@ -3114,11 +3142,34 @@ pub fn select_sky(img: &RgbImage, source_long: u32, feather: i32, edge: i32) -> 
     o.is_usable().then_some(o)
 }
 
+/// 自動判的天際線：由左到右 `cols` 點，各是天空範圍的下緣在畫面高度的哪裡（0~1）。
+/// 只算自動判的那一條，[`SmokeParams::sky_low`] 由呼叫端自己取較低者——
+/// 那條滑桿拖動時線才能立刻跟上，不必每一步重算。
+/// `source_long`＝原圖長邊（`img` 可以是預覽縮圖），與真正去煙時是同一套判定
+#[allow(dead_code)]
+pub fn sky_edge(img: &RgbImage, source_long: u32, cols: usize) -> Vec<f32> {
+    let r = sky_region_of(img, source_long as f32, sky_probe(img).sea, 0);
+    let (w, h) = (r.w, r.h);
+    if w == 0 || h == 0 || cols < 2 {
+        return Vec::new();
+    }
+    (0..cols)
+        .map(|c| {
+            let x = c * (w - 1) / (cols - 1);
+            (0..h)
+                .rev()
+                .find(|&y| r.d[y * w + x] >= 0.5)
+                .map_or(0.0, |y| (y + 1) as f32 / h as f32)
+        })
+        .collect()
+}
+
 pub fn debug_sky_region(img: &RgbImage, params: &SmokeParams) -> RgbImage {
     let r = sky_region_of(
         img,
         params.source_long(img.width().max(img.height())),
         sky_probe(img).sea,
+        params.sky_low,
     );
     let mut out = RgbImage::new(img.width(), img.height());
     for (i, px) in out.pixels_mut().enumerate() {
@@ -3614,6 +3665,7 @@ impl SmokeField {
 pub fn same_field_params(a: &SmokeParams, b: &SmokeParams) -> bool {
     a.detail == b.detail
         && a.sky_only == b.sky_only
+        && a.sky_low == b.sky_low
         && a.fast == b.fast
         && a.preview_of == b.preview_of
         && (a.strength > 0) == (b.strength > 0)
@@ -3681,7 +3733,7 @@ fn field_of(img: &RgbImage, p: &SmokeParams) -> SmokeField {
     // 只在天空去煙：地景與水面沒有煙，卻一樣估得出「煙霧層」，
     // 扣下去只是把岸邊與倒影整片壓暗（見 [`sky_region`]）。強度 0 時不必算
     let sky = (p.sky_only && p.strength > 0)
-        .then(|| sky_region_of(img, p.source_long(fw.max(fh) as u32), sea));
+        .then(|| sky_region_of(img, p.source_long(fw.max(fh) as u32), sea, p.sky_low));
     tick("sky_region_of", &mut t);
     SmokeField {
         smoke,
@@ -4708,6 +4760,41 @@ mod tests {
             removed > 40,
             "暖色的濃煙還是要扣掉，卻只從 {smoke_src:?} 變成 {smoke_out:?}"
         );
+    }
+
+    #[test]
+    fn sky_low_only_extends_the_region_down_to_the_given_height() {
+        // 上半乾淨夜空、下半佈滿紋理的地景：自動判的界線在中間附近
+        let (w, h) = (400u32, 300u32);
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            if y < 150 {
+                Rgb([8, 8, 10])
+            } else if (x / 2 + y / 2) % 2 == 0 {
+                Rgb([150, 120, 80])
+            } else {
+                Rgb([10, 10, 10])
+            }
+        });
+        let sea = sky_probe(&img).sea;
+        let at = |low: i32| sky_region_of(&img, w as f32, sea, low);
+        let px = |p: &Plane, y: usize| p.d[y * w as usize + 200];
+        let auto = at(0);
+        assert!(px(&auto, 50) > 0.9 && px(&auto, 200) < 0.1, "自動判的界線不在中間");
+        // 比自動判的還高：什麼都不變
+        assert_eq!(auto.d, at(20).d, "指定得比自動高時不該往上收");
+        // 畫給使用者看的線要落在範圍真正結束的地方
+        let edge = sky_edge(&img, w, 21);
+        assert_eq!(edge.len(), 21);
+        let y = (edge[10] * h as f32) as usize;
+        assert!(px(&auto, y - 4) > 0.5 && px(&auto, y + 4) < 0.5, "天際線畫錯位置：{y}");
+        let low = at(80);
+        assert!(px(&low, 200) > 0.9, "指定的高度以上要算進範圍");
+        assert!(px(&low, 270) < 0.1, "指定的高度以下不該被動到");
+        assert!(at(100).d.iter().all(|&v| v > 0.99), "拉到底就是整張");
+        assert!(!same_field_params(
+            &SmokeParams::default(),
+            &SmokeParams { sky_low: 80, ..Default::default() }
+        ));
     }
 
     #[test]

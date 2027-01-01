@@ -86,6 +86,10 @@ fn main() {
     if let Ok(v) = std::env::var("SMOKE_SKYONLY") {
         p.sky_only = v != "0";
     }
+    // SMOKE_LOW=0~100：天空下緣（去煙範圍至少做到畫面高度的百分之幾，0＝自動）
+    if let Ok(v) = std::env::var("SMOKE_LOW") {
+        p.sky_low = v.parse().unwrap_or(0);
+    }
     // SMOKE_RESTORE=0：關掉「補回煙裡的軌跡」（預設是開著的）
     if let Ok(v) = std::env::var("SMOKE_RESTORE") {
         p.restore_trails = v != "0";

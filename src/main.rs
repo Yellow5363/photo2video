@@ -5917,6 +5917,14 @@ enum PickTarget {
 /// 「去煙霧」模組的狀態：照片去除煙火煙霧後另存新檔，與影片專案互不相干。
 /// 切到別的模組時整份留著，切回來就是剛才離開的樣子
 struct SmokeTool {
+    /// 目前這張自動判的天際線（見 [`dehaze::sky_edge`]）；None＝還沒量好
+    sky_edge: Option<Vec<f32>>,
+    /// 天際線的量測結果通道（背景量，不佔 `rx`／`busy`）
+    sky_edge_rx: Option<Receiver<(PathBuf, Vec<f32>)>>,
+    /// 「顯示天際線」勾選：一直把線畫在預覽上
+    sky_line: bool,
+    /// 游標正在「天空下緣」那一列上（或正在拖）：沒勾也先把線畫出來
+    sky_line_peek: bool,
     /// 待處理的照片；可一次選多張，逐張切換預覽
     photos: Vec<PathBuf>,
     /// 目前預覽的是第幾張
@@ -6138,6 +6146,10 @@ struct SmokeTool {
 impl Default for SmokeTool {
     fn default() -> Self {
         Self {
+            sky_edge: None,
+            sky_edge_rx: None,
+            sky_line: false,
+            sky_line_peek: false,
             photos: Vec::new(),
             cur: 0,
             base: None,
@@ -6504,6 +6516,8 @@ impl SmokeTool {
         self.params.clear_protect();
         self.params.clear_cloud();
         self.params.sky_color = None;
+        // 天空下緣是對著上一批的構圖指定的，留著會扣到新照片的地景
+        self.params.sky_low = 0;
         self.finish = Finish::default();
         // 文字與疊圖跟著 finish 一起沒了，選取狀態與貼圖快取不能留著指空
         self.sel_text = None;
@@ -6535,6 +6549,9 @@ impl SmokeTool {
         }
         if after.sky_only != before.sky_only {
             dst.sky_only = after.sky_only;
+        }
+        if after.sky_low != before.sky_low {
+            dst.sky_low = after.sky_low;
         }
         if after.shapes != before.shapes {
             dst.shapes = after.shapes.clone();
@@ -18438,6 +18455,9 @@ impl App {
             return;
         };
         self.smoke.base = None;
+        // 天際線也是跟著這張照片的
+        self.smoke.sky_edge = None;
+        self.smoke.sky_edge_rx = None;
         // 精細底圖是跟著這張照片的，換張就放掉（見 [`SMOKE_FINE_CAP`]）
         self.smoke.base_fine = None;
         self.smoke.fine_long = 0;
@@ -18820,8 +18840,17 @@ impl App {
                                 Ok((img, long)) => {
                                     self.smoke.tex_before =
                                         Some(load_rgb_texture(ctx, "smoke_before", &img));
-                                    self.smoke.base = Some(Arc::new(img));
+                                    let img = Arc::new(img);
+                                    self.smoke.base = Some(img.clone());
                                     self.smoke.base_long = long;
+                                    // 天際線只跟照片有關、跟滑桿無關，載進來量一次就好
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    self.smoke.sky_edge_rx = Some(rx);
+                                    let ctx = ctx.clone();
+                                    thread::spawn(move || {
+                                        let _ = tx.send((path, dehaze::sky_edge(&img, long, 200)));
+                                        ctx.request_repaint();
+                                    });
                                     // applied 為 None，下面的重算判斷會立刻排一次預覽
                                 }
                                 Err(e) => self.smoke.error = Some(e),
@@ -18918,6 +18947,13 @@ impl App {
         if self.smoke.auto_left == 0 && self.smoke.auto_rx.is_some() {
             self.smoke.auto_rx = None;
             self.smoke.auto_jobs = None;
+        }
+
+        if let Some(Ok((path, edge))) = self.smoke.sky_edge_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.smoke.sky_edge_rx = None;
+            if self.smoke.current() == Some(&path) {
+                self.smoke.sky_edge = Some(edge);
+            }
         }
 
         // 精細底圖：放大到工作縮圖不夠細時才解（見 [`fine_target`]）
@@ -28149,6 +28185,23 @@ impl App {
                         }
                     } else {
                         self.ui_smoke_canvas_interaction(&mut clipped, &resp, r);
+                        if self.smoke.sky_line || self.smoke.sky_line_peek {
+                            let eff = self.smoke.effective();
+                            // 沒有在「只處理天空」、或根本沒在去煙時，這條線不管任何事
+                            if let (true, Some(edge)) =
+                                (eff.sky_only && eff.strength > 0, &self.smoke.sky_edge)
+                            {
+                                paint_sky_line(
+                                    &clipped,
+                                    r,
+                                    show,
+                                    tex.size_vec2(),
+                                    shown_c.total_deg(),
+                                    edge,
+                                    eff.sky_low,
+                                );
+                            }
+                        }
                         // 疊圖片與文字都在遮色片輔助線之上；文字最後畫，
                         // 與存檔時的順序一致（圖片在下、文字在上）
                         self.ui_smoke_image_overlay(&mut clipped, view, r);
@@ -28431,6 +28484,44 @@ impl App {
                                     self.smoke.set_params(p);
                                 }
                             });
+                            // 關掉「只處理天空」就是整張都做，下緣沒有東西可管
+                            let mut peek = false;
+                            if eff.sky_only {
+                                let mut p = eff.clone();
+                                let row = ui
+                                    .scope(|ui| {
+                                        slider_row(ui, &mut p.sky_low, 0, 100, "天空下緣");
+                                    })
+                                    .response
+                                    .rect;
+                                // 游標移到這一列、或從這一列按住拖出去時先把線畫出來
+                                peek = ui.rect_contains_pointer(row)
+                                    || ui.input(|i| {
+                                        i.pointer.primary_down()
+                                            && i.pointer.press_origin().is_some_and(|o| row.contains(o))
+                                    });
+                                ui.checkbox(&mut self.smoke.sky_line, "顯示天際線").on_hover_text(
+                                    "在照片上畫出去煙做到哪裡：線以上會去煙，線以下完全不動。\n\
+                                     實線＝現在的下緣；虛線＝自動判的位置（拉過天空下緣才有）。\n\
+                                     只是輔助線，不會存進成品。\n\
+                                     不勾的話，游標移到「天空下緣」滑桿上也會暫時顯示",
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "天空下緣＝去煙至少做到畫面多低（頂端 0、底端 100），0＝自動 · 低處的煙沒扣到就往右拉到對岸燈火上方",
+                                    )
+                                    .size(11.0)
+                                    .color(theme::TEXT_WEAK),
+                                );
+                                if p != eff {
+                                    self.smoke.set_params(p);
+                                }
+                            }
+                            // 預覽比這裡先畫，狀態變了要再畫一幀才看得到
+                            if self.smoke.sky_line_peek != peek {
+                                self.smoke.sky_line_peek = peek;
+                                ui.ctx().request_repaint();
+                            }
                         });
                         ui.add_space(6.0);
 
@@ -35741,6 +35832,78 @@ fn paint_layer_ghost(
     let mut pts = quad.to_vec();
     pts.push(quad[0]);
     p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, theme::ACCENT)));
+}
+
+/// 預覽上的天際線：去煙做到哪裡。實線＝實際的下緣，虛線＝自動判的位置
+/// （拉過「天空下緣」、兩者不同時才畫）。
+///
+/// `canvas` 是照片（含旋轉補邊）在螢幕上的矩形、`src` 是照片本身的尺寸，
+/// 換算同 [`paint_rotated_image`]，照片轉過線也跟著轉；`show` 是看得到的範圍，
+/// 標籤夾在裡面，放大平移時才不會跑到畫面外
+fn paint_sky_line(
+    ui: &egui::Ui,
+    canvas: egui::Rect,
+    show: egui::Rect,
+    src: egui::Vec2,
+    deg: f32,
+    edge: &[f32],
+    low: i32,
+) {
+    if edge.len() < 2 || !show.is_positive() {
+        return;
+    }
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let size = src * (canvas.width() / (src.x * cos.abs() + src.y * sin.abs()).max(1.0));
+    let c = canvas.center();
+    let n = (edge.len() - 1) as f32;
+    let line = |low: f32| -> Vec<egui::Pos2> {
+        edge.iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let x = (i as f32 / n - 0.5) * size.x;
+                let y = (e.max(low) - 0.5) * size.y;
+                egui::pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
+            })
+            .collect()
+    };
+    let low = low as f32 / 100.0;
+    let p = ui.painter();
+    let shade = egui::Color32::from_black_alpha(170);
+    // 標籤上的數字與滑桿同一個單位：整條線最低處在畫面高度的百分之幾
+    let pct = |low: f32| (edge.iter().fold(low, |a, &b| a.max(b)) * 100.0).round();
+    let tag = |pts: &[egui::Pos2], text: String, below: bool| {
+        // 貼著看得到的那一段左側放
+        let Some(at) = pts.iter().find(|q| show.shrink(4.0).contains(**q)) else {
+            return;
+        };
+        let g = p.layout_no_wrap(text, egui::FontId::proportional(12.0), theme::TEXT);
+        let s = g.size() + egui::vec2(14.0, 6.0);
+        let y = if below { at.y + 5.0 } else { at.y - s.y - 5.0 };
+        let min = egui::pos2(
+            (at.x + 8.0).min(show.right() - s.x).max(show.left()),
+            y.min(show.bottom() - s.y).max(show.top()),
+        );
+        p.rect_filled(egui::Rect::from_min_size(min, s), 6, shade);
+        p.galley(min + egui::vec2(7.0, 3.0), g, theme::TEXT);
+    };
+    let moved = edge.iter().any(|&e| e < low);
+    if moved {
+        let auto = line(0.0);
+        p.extend(egui::Shape::dashed_line(&auto, egui::Stroke::new(3.0, shade), 7.0, 6.0));
+        p.extend(egui::Shape::dashed_line(
+            &auto,
+            egui::Stroke::new(1.4, theme::TEXT),
+            7.0,
+            6.0,
+        ));
+        tag(&auto, format!("自動 {}", pct(0.0)), false);
+    }
+    let now = line(low);
+    // 底下墊一條深色的，亮的煙火與暗的夜空上都看得清楚
+    p.add(egui::Shape::line(now.clone(), egui::Stroke::new(4.0, shade)));
+    p.add(egui::Shape::line(now.clone(), egui::Stroke::new(2.0, theme::ACCENT)));
+    let what = if moved { "去煙到這裡" } else { "去煙到這裡（自動）" };
+    tag(&now, format!("{what} {}", pct(low)), true);
 }
 
 fn paint_rotated_image(
@@ -43881,6 +44044,44 @@ mod tests {
 
     /// 自動判參數的優先序：動過滑桿的那張以使用者調的為準，
     /// 其餘各套自己量出來的值，關掉自動就整批回到共用參數
+    /// 天際線畫在照片的正確高度：沒拉「天空下緣」只有一條實線、拉過才多一條虛線
+    #[test]
+    fn the_sky_line_lands_where_the_dehaze_stops() {
+        let canvas = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 400.0));
+        let edge = vec![0.5f32; 11];
+        let draw = |low: i32, deg: f32| {
+            let ctx = egui::Context::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_sky_line(ui, canvas, canvas, egui::vec2(1600.0, 800.0), deg, &edge, low);
+                });
+            });
+            let (mut lines, mut dashes) = (Vec::new(), 0);
+            for s in out.shapes {
+                match s.shape {
+                    egui::Shape::Path(p) => lines.push(p.points),
+                    egui::Shape::LineSegment { .. } => dashes += 1,
+                    _ => {}
+                }
+            }
+            (lines, dashes)
+        };
+        let (auto, dashes) = draw(0, 0.0);
+        assert_eq!(dashes, 0, "沒拉過不該有虛線");
+        assert!(auto[0].iter().all(|p| (p.y - 250.0).abs() < 0.5), "自動線該在一半高");
+        assert!((auto[0][0].x - 100.0).abs() < 0.5 && (auto[0][10].x - 900.0).abs() < 0.5);
+        let (low, dashes) = draw(75, 0.0);
+        assert!(dashes > 0, "拉過要留著自動的虛線比對");
+        assert!(low[0].iter().all(|p| (p.y - 350.0).abs() < 0.5), "實線該在 75%");
+        // 比自動還高：不往上收，也不畫虛線
+        let (high, dashes) = draw(20, 0.0);
+        assert_eq!(dashes, 0);
+        assert!((high[0][0].y - 250.0).abs() < 0.5);
+        // 轉 180 度，線跟著照片轉：75% 變成從底下算
+        let (flip, _) = draw(75, 180.0);
+        assert!(flip[0].iter().all(|p| (p.y - 150.0).abs() < 0.5), "照片轉過線要跟著轉");
+    }
+
     #[test]
     fn auto_values_yield_to_what_the_user_adjusted() {
         let (a, b) = (PathBuf::from("a.jpg"), PathBuf::from("b.jpg"));
